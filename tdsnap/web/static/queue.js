@@ -146,6 +146,12 @@ async function reopenQueued(page) {
       `Finish or remove the buttons and changes you have open before changing “${page}”.`;
     return;
   }
+  if (state.heldEdits[queued.parentId] && countEdits(queued.edits)) {
+    $("chip-note").textContent =
+      `You have planned newer changes for “${page}”. Open that page to finish or remove `
+      + "them, or apply the queue first.";
+    return;
+  }
   removeFromQueue(page);
   setAsideEdits();
   setOperation("existing");

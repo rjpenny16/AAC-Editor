@@ -37,6 +37,11 @@ Windows. Live editing still needs the real-device check in
   page. Their spaces stay reserved.
 - Grid 3 and `.gridset`: cells can trade places.
 - Exported pages with no `SyncData` row, which are normal, can be edited.
+- Grid 3: a cell that was only half written when an edit failed is taken back.
+  It used to stay, with the message that nothing was changed.
+- TD Snap: changing only what a button says counts as one step, so putting it
+  back can no longer reach into earlier work.
+- If the answer to a queued run is lost, the app says pages may have changed.
 
 **Nothing planned is lost**
 
@@ -44,6 +49,8 @@ Windows. Live editing still needs the real-device check in
   changed.
 - Changes planned on one page wait for it while another is open, and survive a
   failed read, an undo, or a board import.
+- Changing a queued page no longer replaces newer changes planned for it, and
+  going back from an undo no longer leaves new work unprotected.
 - A resumed draft goes back to its own page, or to the new page it was for.
 - An open edited copy is kept for a week. A download counts as saved only once
   the whole file has been sent.

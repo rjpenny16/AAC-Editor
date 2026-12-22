@@ -7,7 +7,7 @@ import { configReady, api, refreshToken } from "./api.js";
 import { wireRadioGroups } from "./a11y.js";
 import { renderWords } from "./chips.js";
 import {
-  checkLiveAgain, rememberFileSession, resumeFileSession, selectProvider,
+  checkLiveAgain, resumeFileSession, selectProvider,
 } from "./connect.js";
 import { renderPreview } from "./preview.js";
 import { plannedWorkWarning } from "./support.js";
@@ -208,9 +208,15 @@ async function offerRecoverableCopy() {
 
 $("recover-open-btn").addEventListener("click", async () => {
   if (!recoverable) return;
+  if (state.connected) {
+    // Opening it now would take the place of what is open.
+    $("recover-banner-text").textContent =
+      `Finish what you have open first. Then choose “${$("file-badge").textContent.split(" · ").pop()}” `
+      + `at the top, and open the copy of “${recoverable.filename}”.`;
+    return;
+  }
   $("recover-banner").hidden = true;
-  rememberFileSession(recoverable.session_id);
-  if (!(await resumeFileSession())) {
+  if (!(await resumeFileSession(recoverable.session_id))) {
     $("live-status").textContent =
       "That edited copy could not be opened. The original file is unchanged.";
   }

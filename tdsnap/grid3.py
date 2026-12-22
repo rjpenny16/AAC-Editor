@@ -1192,22 +1192,47 @@ def _rollback_saved(auto, restored, maximum: int) -> None:
         )
 
 
-def _failed_grid3_edit(auto, exc, restored, undo_steps, rollback_attempted):
+class _Steps:
+    """How many steps an edit has made in Grid 3, for its rollback.
+
+    ``done`` counts the ones known to have landed. ``tried`` also counts the
+    one under way: when that one fails, whether it landed is not known, and it
+    must not be reported as "nothing was changed".
+    """
+
+    def __init__(self):
+        self.done = self.tried = 0
+
+    def begin(self) -> None:
+        self.tried = self.done + 1
+
+    def land(self, count: int = 1) -> None:
+        self.done += count
+        self.tried = self.done
+
+
+def _failed_grid3_edit(auto, exc, restored, undo_steps, rollback_attempted, tried=None):
     """The single error a failed Grid 3 edit raises, with its outcome (B1, B7).
 
     Shared by edit_page and create_linked_grid, which used to carry two copies
     of this block (the pattern behind REL-015). Grid 3 is always handed back
     to the viewer, and a failure to do that never replaces the error.
+
+    *tried* is *undo_steps* plus a step that may have landed before it failed.
+    It only ever bounds the unsaved restore, which stops by itself once the
+    grid is clean; a saved rollback presses Undo for the certain steps alone.
     """
+    tried = undo_steps if tried is None else tried
     outcome = errors.outcome_of(exc)
     try:
         if rollback_attempted:
             pass  # one attempt only; its own error is *exc*
-        elif not undo_steps:
+        elif not tried:
             outcome = errors.REFUSED
         elif restored():
-            _restore_unsaved(auto, undo_steps)
-            outcome = errors.ROLLED_BACK
+            landed = bool(undo_steps) or _dirty(auto)
+            _restore_unsaved(auto, tried)
+            outcome = errors.ROLLED_BACK if landed else errors.REFUSED
         else:
             _rollback_saved(auto, restored, undo_steps)
             outcome = errors.ROLLED_BACK
@@ -1223,6 +1248,15 @@ def _failed_grid3_edit(auto, exc, restored, undo_steps, rollback_attempted):
     finally:
         with contextlib.suppress(Exception):
             _leave_edit_mode(auto)
+    if outcome == errors.REFUSED and tried:
+        # Text still in an open editor does not mark the grid as edited, and
+        # leaving Edit Mode can keep it. So "unchanged" is read, not assumed.
+        try:
+            unchanged = not _dirty(auto) and restored()
+        except Exception:
+            unchanged = False
+        if not unchanged:
+            outcome = errors.UNKNOWN
     if isinstance(exc, PagesetError):
         exc.outcome = outcome
         exc.page_touched = outcome != errors.REFUSED
@@ -1456,23 +1490,27 @@ def _create_cell(auto, editor, kind: str):
     return dialog
 
 
-def _write_cell(auto, editor, item: dict) -> tuple[int, int]:
-    """Turn the selected blank into a Write cell; returns (undo steps, symbols)."""
+def _write_cell(auto, editor, item: dict, steps: _Steps) -> int:
+    """Turn the selected blank into a Write cell; returns how many symbols it got."""
+    steps.begin()
     _create_cell(auto, editor, "Write")
     _wait_for(
         lambda: _dialog(auto, "Create Cell") is None and _find_named(editor, "Write"),
         "Grid 3 did not expose the new Write command.",
     )
-    steps = 1
+    steps.land()
+    steps.begin()
     _label_cell(auto, editor, item["label"])
-    steps += 1
+    steps.land()
     if item["message"] and item["message"] != item["label"]:
-        steps += _set_message(auto, editor, item["message"], item["label"])
-    symbols = 0
-    if item.get("symbol", True) and _try_symbol(auto, editor, item["label"]):
-        symbols = 1
-        steps += 1
-    return steps, symbols
+        steps.begin()
+        steps.land(_set_message(auto, editor, item["message"], item["label"]))
+    if not item.get("symbol", True):
+        return 0
+    steps.begin()
+    found = int(_try_symbol(auto, editor, item["label"]))
+    steps.land(found)
+    return found
 
 
 def _dialog(auto, title: str):
@@ -1529,14 +1567,14 @@ def probe_accessibility() -> dict:
     try:
         live = _live_cells(editor, _positions(grid), editing=True)
         _select_cell(editor, (blank.x, blank.y))
+        undo_steps += 1  # counted first: a step that fails may still have landed
         _create_cell(auto, editor, "Write")
-        undo_steps += 1
         _wait_for(
             lambda: _dialog(auto, "Create Cell") is None and _find_named(editor, "Write"),
             "Grid 3 did not expose the provisional Write command.",
         )
-        _label_cell(auto, editor, probe_label)
         undo_steps += 1
+        _label_cell(auto, editor, probe_label)
         _wait_for(
             lambda: _dirty(auto),
             "Grid 3 did not report the provisional compatibility edit.",
@@ -1812,7 +1850,7 @@ def edit_page(items=(), changes=(), removals=(), moves=(), fingerprint=None,
     _live_cells(window, positions)
     backup = _take_backup(active.path)
     editor = _enter_edit_mode(auto, window, active)
-    undo_steps = 0
+    steps = _Steps()
     symbols = 0
     rollback_verified = False
     restored = lambda: _semantic(_fresh_grid(active)) == baseline  # noqa: E731
@@ -1820,17 +1858,20 @@ def edit_page(items=(), changes=(), removals=(), moves=(), fingerprint=None,
         _live_cells(editor, positions, editing=True)  # every reviewed cell must be exposed
         for slot in removals:
             _select_cell(editor, _at(grid, slot))
+            steps.begin()
             _activate(_ribbon_button(editor, "Delete"))
-            undo_steps += 1
+            steps.land()
         for source, to, _label in move_steps:
             _select_cell(editor, _at(grid, source))
             _activate(_ribbon_button(editor, "Copy"))
             _select_cell(editor, _at(grid, to))
+            steps.begin()
             _activate(_ribbon_button(editor, "Paste"))
-            undo_steps += 1
+            steps.land()
             _select_cell(editor, _at(grid, source))
+            steps.begin()
             _activate(_ribbon_button(editor, "Delete"))
-            undo_steps += 1
+            steps.land()
         for change in changes:
             # A change to a cell that is also moving names where it was
             # reviewed; by now that cell sits in its new square.
@@ -1838,18 +1879,18 @@ def edit_page(items=(), changes=(), removals=(), moves=(), fingerprint=None,
             was = grid.cell_for_slot(change["slot"])
             label, message = _spoken_after_change(was, change)
             if label != was.label:
+                steps.begin()
                 _label_cell(auto, editor, label)
-                undo_steps += 1
+                steps.land()
             # Separate spoken text stays as it is, with the symbols Grid 3 keeps
             # in it. A cell that speaks its own label has to follow the new one.
             follows_label = was.message in (None, was.label) and label != was.label
             if follows_label or message != (was.message or was.label):
-                undo_steps += _set_message(auto, editor, message, label)
+                steps.begin()
+                steps.land(_set_message(auto, editor, message, label))
         for item in normalized:
             _select_cell(editor, _at(grid, item["slot"]))
-            steps, found = _write_cell(auto, editor, item)
-            undo_steps += steps
-            symbols += found
+            symbols += _write_cell(auto, editor, item, steps)
         _save(auto)
         updated = _wait_for(
             lambda: (fresh if _semantic(fresh := _fresh_grid(active)) != baseline else None),
@@ -1909,7 +1950,7 @@ def edit_page(items=(), changes=(), removals=(), moves=(), fingerprint=None,
         if problems:
             rollback_verified = True
             try:
-                _rollback_saved(auto, restored, undo_steps)
+                _rollback_saved(auto, restored, steps.done)
             except PagesetError as rollback_error:
                 raise PagesetError(
                     "Grid 3 did not save what was reviewed: " + "; ".join(problems)
@@ -1923,7 +1964,8 @@ def edit_page(items=(), changes=(), removals=(), moves=(), fingerprint=None,
                 code="VERIFY_MISMATCH", outcome=errors.ROLLED_BACK, page_touched=True,
             )
     except Exception as exc:
-        failure = _failed_grid3_edit(auto, exc, restored, undo_steps, rollback_verified)
+        failure = _failed_grid3_edit(
+            auto, exc, restored, steps.done, rollback_verified, steps.tried)
         if failure is exc:
             raise
         raise failure from exc
@@ -2030,7 +2072,7 @@ def add_topic_page(title, items, link_slot=None, fingerprint=None) -> dict:
     _live_cells(window, positions)
     backup = _take_backup(active.path)
     editor = _enter_edit_mode(auto, window, active)
-    undo_steps = 0
+    steps = _Steps()
     symbols = 0
     rollback_verified = False
 
@@ -2059,10 +2101,11 @@ def add_topic_page(title, items, link_slot=None, fingerprint=None) -> dict:
         if setter is None:
             raise PagesetError("Grid 3's new grid name field did not accept a value.")
         setter.SetValue(title)
+        steps.begin()
         _activate(_wait_for(
             lambda: _find_id(dialog, "OKButton", 6), "Grid 3's OK control was not accessible."
         ))
-        undo_steps += 1
+        steps.land()
         _wait_for(
             lambda: _dialog(auto, "Create Cell") is None and _dirty(auto),
             "Grid 3 did not create the linked grid.",
@@ -2083,9 +2126,7 @@ def add_topic_page(title, items, link_slot=None, fingerprint=None) -> dict:
         _live_cells(editor, new_positions - {(0, 0)}, editing=True)  # every blank exposed
         for item in normalized:
             _select_cell(editor, _at(grid, item["slot"]))
-            steps, found = _write_cell(auto, editor, item)
-            undo_steps += steps
-            symbols += found
+            symbols += _write_cell(auto, editor, item, steps)
         _save(auto)
         created = _wait_for(
             lambda: _fresh_grid(active, title), "Grid 3 did not save the new grid.", timeout=12,
@@ -2126,7 +2167,7 @@ def add_topic_page(title, items, link_slot=None, fingerprint=None) -> dict:
         if problems:
             rollback_verified = True
             try:
-                _rollback_saved(auto, restored, undo_steps)
+                _rollback_saved(auto, restored, steps.done)
             except PagesetError as rollback_error:
                 raise PagesetError(
                     "Grid 3 did not save what was reviewed: " + "; ".join(problems)
@@ -2140,7 +2181,8 @@ def add_topic_page(title, items, link_slot=None, fingerprint=None) -> dict:
                 code="VERIFY_MISMATCH", outcome=errors.ROLLED_BACK, page_touched=True,
             )
     except Exception as exc:
-        failure = _failed_grid3_edit(auto, exc, restored, undo_steps, rollback_verified)
+        failure = _failed_grid3_edit(
+            auto, exc, restored, steps.done, rollback_verified, steps.tried)
         if failure is exc:
             raise
         raise failure from exc

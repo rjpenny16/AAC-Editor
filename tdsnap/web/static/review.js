@@ -267,6 +267,7 @@ function prepareUndoReview() {
   };
   state.pendingEdit = Object.freeze({
     kind: "undo",
+    fromResult: state.wizardStep === "result",
     operation: "existing",
     path: state.provider === "grid3" ? "/api/grid3/undo" : "/api/tdsnap/undo",
     payload: Object.freeze({}),
@@ -401,8 +402,13 @@ buildForm.addEventListener("submit", (event) => {
 
 $("review-back-btn").addEventListener("click", () => {
   if (state.applyInFlight) return;
+  const fromResult = state.pendingEdit?.fromResult;
   state.pendingEdit = null;
-  show("items");
+  // An undo opened from the result screen follows an edit that is finished
+  // with. Its words are not the start of the next one, so this leaves the way
+  // “Add more buttons” does.
+  if (fromResult) $("another-btn").click();
+  else show("items");
 });
 
 /* While an edit is being applied, the controls that leave this screen are
@@ -555,7 +561,13 @@ $("confirm-update-btn").addEventListener("click", async () => {
         Object.assign(error, {
           outcome: result.outcome, code: result.code, op: result.op,
         });
-        if (result.succeeded) {
+        if (result.succeeded && batching && result.outcome !== "verified") {
+          // One outcome stands for the whole run here, and the worst of its
+          // pages says nothing about the ones that went in before it.
+          error.outcome = "unknown";
+          error.message = "The answer from AAC Editor was lost, and some of the queued "
+            + "pages may have been changed. Check each of them.";
+        } else if (result.succeeded) {
           error.message = "The answer from AAC Editor was lost, but the edit itself "
             + "finished. Check the page to see it.";
         }

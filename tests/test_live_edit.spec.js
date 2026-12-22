@@ -342,6 +342,27 @@ test.describe('beginner word-adding regressions', () => {
     await expect(page.locator('#chip-note')).toContainText('pear is already');
   });
 
+  test('a saved rename counts at once, not after the dialog has finished closing', async ({ page }) => {
+    await mockTD(page, { layout: defaultLayout('Eating', {
+      content_readable: true,
+      buttons: [{ slot: 0, label: 'apple', message: '', editable: true }],
+      free_slots: [1, 2, 3, 4, 5],
+    }) });
+    await existingItems(page);
+    await page.locator('#preview .cell.existing').filter({ hasText: 'apple' }).click();
+    await page.locator('#edit-label').fill('pear');
+    // One task, so nothing the browser queued on closing has run in between.
+    await page.evaluate(() => {
+      document.getElementById('edit-save').click();
+      const input = document.getElementById('word-input');
+      input.value = 'apple, pear';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('word-add-btn').click();
+    });
+    await expect(page.locator('.chip-body')).toHaveText(['apple']);
+    await expect(page.locator('#chip-note')).toContainText('pear is already');
+  });
+
   test('changing pages does not carry a pending removal to the same label on another page', async ({ page }) => {
     let current = 'Eating';
     await mockTD(page, {
@@ -5600,6 +5621,23 @@ test.describe('quitting and coming back', () => {
     await expect.poll(() => closed).toBe(1);
   });
 
+  test('an unsaved copy waits while something else is open', async ({ page }) => {
+    await mockTD(page);
+    await page.route('**/api/pageset/recoverable', (route) => fulfillJson(route, {
+      ok: true,
+      sessions: [{ session_id: 'old-session', filename: 'client.sps', edits: 2,
+        modified: 1700000000 }],
+    }));
+    await connect(page);
+    const remembered = () => page.evaluate(() => JSON.stringify(window.sessionStorage));
+    const before = await remembered();
+    await page.locator('#recover-open-btn').click();
+    await expect(page.locator('#recover-banner')).toBeVisible();
+    await expect(page.locator('#recover-banner-text')).toContainText('client.sps');
+    await expect(page.locator('#recover-banner-text')).toContainText('at the top');
+    expect(await remembered()).toBe(before);
+  });
+
   test('an unsaved copy from last time can be opened again', async ({ page }) => {
     await mockTD(page);
     await page.route('**/api/pageset/recoverable', (route) => fulfillJson(route, {
@@ -5926,6 +5964,66 @@ test.describe('planned work is never dropped silently', () => {
     await expect(page.locator('#chip-note')).toContainText('Finish or remove');
     await expect(page.locator('#queue-list li')).toHaveCount(1);
     await expect(page.locator('#chipbox .chip-body')).toContainText('go');
+  });
+
+  test('taking a page out of the queue does not replace newer changes kept for it', async ({ page }) => {
+    await mockPages(page);
+    await existingItems(page);
+    await goTo(page, 'Games');
+    await removeChessAndQueue(page);
+    await page.locator('#preview .cell.existing').filter({ hasText: 'chess' }).click();
+    await page.locator('#edit-label').fill('chess set');
+    await page.locator('#edit-label').press('Enter');
+    await expect(page.locator('#preview')).toContainText('chess set');
+    await goTo(page, 'Eating');
+    await page.locator('#queue-list button[aria-label="Change what is queued for Games"]').click();
+    await expect(page.locator('#chip-note')).toContainText('newer changes');
+    await expect(page.locator('#queue-list li')).toHaveCount(1);
+    await expect(page.locator('#current-page-label')).toHaveText('Eating');
+    await goTo(page, 'Games');
+    await expect(page.locator('#preview')).toContainText('chess set');
+  });
+
+  test('going back from undoing an applied edit starts fresh, and guards what comes next', async ({ page }) => {
+    await mockPages(page);
+    await page.route('**/api/tdsnap/edit-plan', (route) => fulfillJson(route, {
+      ok: true, page: 'Eating', buttons: 1, changed: 0, removed: 0, moved: 0, warnings: [],
+      checks: { td_snap_edit: 'pass' },
+      undo: { page: 'Eating', grid: { cols: 3, rows: 2 }, warnings: [],
+        restores: { adds: [], changes: [], removals: [{ label: 'melon', message: null }], moves: [] } },
+    }));
+    await existingItems(page);
+    await addWord(page, 'melon');
+    await page.locator('#build-btn').click();
+    await page.locator('#confirm-update-btn').click();
+    await expect(page.locator('#success-state')).toBeVisible();
+    await page.locator('#undo-edit-btn').click();
+    await page.locator('#review-back-btn').click();
+    await expect(page.locator('#wizard-items')).toBeVisible();
+    await expect(page.locator('#chipbox .chip')).toHaveCount(0);
+    await removePear(page);
+    expect(await asksToLeave(page)).toBe(true);
+    await goTo(page, 'Games');
+    await expect(page.locator('#chip-note')).toContainText('is kept');
+  });
+
+  test('a lost answer to a queued run never says nothing was changed', async ({ page }) => {
+    await mockPages(page);
+    await page.route('**/api/tdsnap/batch', (route) => route.abort('connectionreset'));
+    // One page went in and the next was refused: the run as a whole says refused.
+    await page.route('**/api/operation-result/*', (route) => fulfillJson(route, {
+      ok: true, known: true, done: true, outcome: 'refused', op: 'beef', succeeded: true,
+    }));
+    await existingItems(page);
+    await queueWord(page, 'apple');
+    await goTo(page, 'Games');
+    await queueWord(page, 'go');
+    await page.locator('#queue-review-btn').click();
+    await page.locator('#confirm-update-btn').click();
+    const error = page.locator('#review-error');
+    await expect(error).toContainText('some of the queued pages may have been changed');
+    await expect(error).not.toContainText('Nothing was changed');
+    await expect(error).not.toContainText('safe to try again');
   });
 
   test('buttons that were not in the batch are still there after it', async ({ page }) => {

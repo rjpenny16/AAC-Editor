@@ -260,8 +260,7 @@ function rememberedFileSession() {
 
 /* After a reload: reopen the exported copy this tab was working in, if the
    app still has it. Quietly does nothing when it does not. */
-async function resumeFileSession() {
-  const sessionId = rememberedFileSession();
+async function resumeFileSession(sessionId = rememberedFileSession()) {
   if (!sessionId || state.connected) return false;
   // REL-021: any error here used to forget the session silently, including
   // a transient timeout. One retry for anything but "it is gone", and the

@@ -2092,10 +2092,12 @@ def _change_button(auto, window, cell, current, label=None, message=None):
     """Rewrite the label and/or spoken message of one existing button.
 
     ``label``/``message`` of ``None`` mean "leave this as it is"; an empty
-    message means "go back to speaking the label".
+    message means "go back to speaking the label". The caller has counted one
+    write; only a message on top of a new label is a second.
     """
     field = _select_button(auto, window, cell, current)
-    if label and label != current:
+    renamed = bool(label) and label != current
+    if renamed:
         _set_value(field, label)
         _wait_for(
             lambda: _filled_label_field(window, label),
@@ -2108,7 +2110,8 @@ def _change_button(auto, window, cell, current, label=None, message=None):
     message_box = _find(window, automation_id=selectors.MESSAGE_BOX, control_type="EditControl")
     if message_box is None:
         raise PagesetError(f"TD Snap did not expose the spoken-message field for {name!r}.")
-    _note_write("change")
+    if renamed:
+        _note_write("change")
     _set_value(message_box, message)
     _wait_for(
         lambda: (_value(message_box) or "") == message,

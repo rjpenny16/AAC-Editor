@@ -495,6 +495,25 @@ def test_live_add_button_requires_requested_spoken_message_field(monkeypatch):
     assert live._writes() == 1
 
 
+@pytest.mark.parametrize("label, message, extra", [
+    (None, "speak this", 0), ("hey", "speak this", 1), ("hey", None, 0),
+])
+def test_a_change_counts_one_write_for_each_thing_it_changes(monkeypatch, label, message, extra):
+    """The caller counts the change itself. Counting a message-only change twice
+    let a rollback press Undo once too often, into the person's earlier work."""
+    box = SimpleNamespace(value="")
+    monkeypatch.setattr(live, "_select_button", lambda *_args: SimpleNamespace(value="hello"))
+    monkeypatch.setattr(live, "_filled_label_field", lambda *_args: object())
+    monkeypatch.setattr(live, "_expand_editor", lambda _window: None)
+    monkeypatch.setattr(live, "_collapse_editor", lambda _window: None)
+    monkeypatch.setattr(live, "_find", lambda *_args, **_kwargs: box)
+    monkeypatch.setattr(live, "_set_value", lambda control, value: setattr(control, "value", value))
+    monkeypatch.setattr(live, "_value", lambda control: control.value)
+    live._reset_writes()
+    live._change_button(object(), object(), object(), "hello", label, message)
+    assert live._writes() == extra
+
+
 def test_live_click_coordinates_scale_from_client_origin(monkeypatch):
     monkeypatch.setattr(live, "_client_origin", lambda _window: (1600, 80))
     monkeypatch.setattr(live, "_window_dpi", lambda _window: 120)

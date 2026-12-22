@@ -558,12 +558,13 @@ class FakeGrid3:
         self.cells[self.selected] = (self.cells[self.selected][0], message)
         return 1
 
-    def write(self, auto, editor, item):
+    def write(self, auto, editor, item, steps):
         self.actions.append(("write", item["label"]))
         target = self.grids[self.current_grid] if self.current_grid != "Home" else self.cells
         target[self.selected] = (item["label"], item["message"] or item["label"])
         self.dirty = True
-        return 2, 1
+        steps.land(2)
+        return 1
 
     def find_id(self, root, automation_id, depth=12):
         if automation_id == "FollowJump_ButtonCommandParameter" and not self.links:
@@ -1030,6 +1031,87 @@ def test_a_failed_edit_rolls_back_once_and_always_leaves_edit_mode(monkeypatch):
     again = grid3._failed_grid3_edit(
         object(), PagesetError("x", outcome="partial"), fake.restored, 3, True)
     assert "undo" not in fake.events and again.outcome == "partial"
+
+
+_REAL_WRITE_CELL = grid3._write_cell
+_REAL_RESTORE_UNSAVED = grid3._restore_unsaved
+
+
+def _half_written(monkeypatch, grid_root):
+    """Grid 3 with the real cell writing and the real unsaved restore."""
+    fake = FakeGrid3(monkeypatch, grid_root)
+    before = dict(fake.cells)
+
+    def create(_auto, _editor, _kind):
+        fake.cells[fake.selected] = ("", "")
+        fake.dirty, fake.dialog = True, None
+
+    def undo(_auto):
+        fake.rollbacks.append("undo")
+        fake.cells = dict(before)
+        fake.dirty = False
+
+    monkeypatch.setattr(grid3, "_write_cell", _REAL_WRITE_CELL)
+    monkeypatch.setattr(grid3, "_restore_unsaved", _REAL_RESTORE_UNSAVED)
+    monkeypatch.setattr(grid3, "_create_cell", create)
+    monkeypatch.setattr(grid3, "_undo_once", undo)
+    return fake, before
+
+
+def _fails(message, before=lambda: None):
+    def fail(*_args):
+        before()
+        raise PagesetError(message)
+    return fail
+
+
+def test_a_word_that_fails_halfway_is_taken_back_not_called_unchanged(grid_root, monkeypatch):
+    """The cell had been made, but its steps were counted only once all of them
+    worked: "nothing was changed", with the new cell still in the grid."""
+    fake, before = _half_written(monkeypatch, grid_root)
+    monkeypatch.setattr(grid3, "_label_cell", _fails("label editor did not take focus"))
+    with pytest.raises(PagesetError, match="did not take focus") as caught:
+        grid3.edit_page(items=[{"label": "new", "slot": 1}],
+                        fingerprint=grid3._fingerprint(fake.active))
+    assert fake.rollbacks == ["undo"] and fake.cells == before
+    assert caught.value.outcome == "rolled_back" and caught.value.page_touched is True
+
+
+def test_a_change_that_fails_halfway_is_taken_back(grid_root, monkeypatch):
+    fake, before = _half_written(monkeypatch, grid_root)
+    monkeypatch.setattr(grid3, "_label_cell", _fails(
+        "Grid 3 stopped answering", lambda: fake.label("he")))
+    with pytest.raises(PagesetError) as caught:
+        grid3.edit_page(changes=[{"slot": 0, "label": "hey"}],
+                        fingerprint=grid3._fingerprint(fake.active))
+    assert fake.rollbacks == ["undo"] and fake.cells == before
+    assert caught.value.outcome == "rolled_back"
+
+
+def test_a_first_step_that_did_nothing_is_still_a_refusal(grid_root, monkeypatch):
+    fake, before = _half_written(monkeypatch, grid_root)
+    monkeypatch.setattr(grid3, "_create_cell", _fails("Create Cell was not accessible"))
+    with pytest.raises(PagesetError) as caught:
+        grid3.edit_page(items=[{"label": "new", "slot": 1}],
+                        fingerprint=grid3._fingerprint(fake.active))
+    assert fake.rollbacks == [] and fake.cells == before
+    assert caught.value.outcome == "refused" and caught.value.page_touched is False
+
+
+def test_text_grid3_only_kept_on_leaving_is_not_called_unchanged(grid_root, monkeypatch):
+    """Text still in an open editor does not mark the grid as edited yet."""
+    fake, _before = _half_written(monkeypatch, grid_root)
+    monkeypatch.setattr(grid3, "_label_cell", _fails("Grid 3 stopped answering"))
+
+    def leave(_auto):
+        fake.cells[(0, 0)] = ("he", "hi there")
+        fake.save()
+
+    monkeypatch.setattr(grid3, "_leave_edit_mode", leave)
+    with pytest.raises(PagesetError) as caught:
+        grid3.edit_page(changes=[{"slot": 0, "label": "hey"}],
+                        fingerprint=grid3._fingerprint(fake.active))
+    assert caught.value.outcome == "unknown" and caught.value.page_touched is True
 
 
 def test_a_failure_before_any_step_is_a_refusal(monkeypatch):
