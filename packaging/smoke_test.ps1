@@ -70,7 +70,7 @@ try {
             -ContentType "application/json" -Body "{}" -TimeoutSec 60 | Out-Null
         do {
             Start-Sleep -Seconds 2
-            $download = (Invoke-RestMethod "$base/api/ai/download" -TimeoutSec 10).download
+            $download = (Invoke-RestMethod "$base/api/ai/download" -Headers $headers -TimeoutSec 10).download
         } while ($download.status -eq "downloading")
         if ($download.status -eq "ready") { break }
         Start-Sleep -Seconds 10
@@ -85,7 +85,7 @@ try {
         throw "The installed app gave no suggestions: $($answer.error)"
     }
     Write-Output "Suggestions from the installed app: $($answer.words -join ', ')"
-    $status = Invoke-RestMethod "$base/api/ai/status" -TimeoutSec 60
+    $status = Invoke-RestMethod "$base/api/ai/status" -Headers $headers -TimeoutSec 60
     if ($status.local.engine_problem) {
         throw "The installed suggestion engine reported: $($status.local.engine_problem)"
     }

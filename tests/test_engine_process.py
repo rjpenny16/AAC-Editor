@@ -35,7 +35,8 @@ def moody_engine(conn):
         if word == "crash":
             os._exit(3)
         if word == "illegal":
-            os.kill(os.getpid(), signal.SIGILL) if os.name != "nt" else os._exit(0xC000001D)
+            # 0xC000001D as the signed number Windows takes.
+            os.kill(os.getpid(), signal.SIGILL) if os.name != "nt" else os._exit(-1073741795)
         if word == "hang":
             time.sleep(600)
         if word == "refuse":
