@@ -161,7 +161,7 @@ def _drive(call):
 
 # REL-011: automation calls used to have no deadline, so one hung call into an
 # unresponsive app held the live lock for ever. Reads give up just before the
-# browser does; writes get long enough for a batch of several pages.
+# browser does; a write gets this long for each page it edits.
 READ_DEADLINE_SECONDS = 55
 WRITE_DEADLINE_SECONDS = 600
 # Set when a write passed its deadline: live writes are refused until the
@@ -1479,7 +1479,7 @@ def diagnostics_report():
     native = _runtime["native"]
     if _LIVE_LOCK.acquire(timeout=2):
         try:
-            live_facts = _AUTOMATION.run(diagnostics.live_report)
+            live_facts = _AUTOMATION.run(diagnostics.live_report, deadline=READ_DEADLINE_SECONDS)
         except Exception as exc:  # the report must still be produced
             live_facts = {"tdsnap": {"probe_failed": type(exc).__name__},
                           "grid3": {"probe_failed": type(exc).__name__}}
@@ -1663,7 +1663,8 @@ def live_status():
         if not _LIVE_LOCK.acquire(blocking=False):
             return jsonify({"ok": True, "busy": True})
         try:
-            status = _AUTOMATION.run(lambda: live.status(False))
+            status = _AUTOMATION.run(
+                lambda: live.status(False), deadline=READ_DEADLINE_SECONDS)
         finally:
             _LIVE_LOCK.release()
         return jsonify({"ok": True, **status})

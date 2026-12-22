@@ -30,6 +30,7 @@ OPERATIONS = {
     "add_two": dict(items=[{"label": "plum", "slot": 2, "symbol": False},
                            {"label": "fig", "slot": 4, "message": "a fig", "symbol": False}]),
     "change": dict(changes=[{"slot": 0, "label": "apples"}]),
+    "change_spoken": dict(changes=[{"slot": 1, "label": "pears"}]),
     "remove": dict(removals=[3]),
     "move": dict(moves=[{"slot": 0, "to": 5}]),
     "mixed": dict(items=[{"label": "plum", "slot": 2, "symbol": False}],
@@ -81,6 +82,10 @@ def check_invariants(fake, report, error, operation, context):
     assert fake.inputs_without_foreground == 0, (context, "input sent to another window")
     assert fake.edit_mode is False or getattr(error, "still_in_edit_mode", False), (
         context, "left in edit mode without saying so")
+    if errors.outcome_of(error) in (errors.PARTIAL, errors.UNKNOWN) and fake.done_presses:
+        # Done commits what is on screen. Pressing it on a page nobody can
+        # vouch for takes away the person's own chance to undo in TD Snap.
+        assert fake.done_presses <= fake.done_before_failure, (context, "Done after unknown")
     if report is not None:
         assert report["outcome"] in (errors.VERIFIED, errors.VERIFIED_WITH_GAPS), context
         assert labels(fake.page) == labels(expected_page(operation)), context
@@ -112,6 +117,35 @@ def sweep_cases():
 def test_single_fault_sweep(monkeypatch, operation, fault, step):
     fake, report, error = run(monkeypatch, operation, {step: fault})
     check_invariants(fake, report, error, operation, (operation, fault, step))
+
+
+def test_a_rollback_that_loses_the_foreground_presses_nothing_more(monkeypatch):
+    """Another window came to the front while an edit was being put back.
+
+    Checking a button's label needs its editor, which needs the foreground.
+    That failed read used to count as "not restored yet", so Undo was pressed
+    again although the page was already as it was.
+    """
+    fake = FakeTDSnap(START)
+    install(monkeypatch, fake)
+    real_undo = fake.press_undo
+
+    def undo_then_lose_focus():
+        real_undo()
+        fake.foreground = False
+
+    fake.press_undo = undo_then_lose_focus
+    # Three writes noted for one real one: the cap alone does not protect.
+    fake.write(1, ("pears", "I want a pear"))
+    with pytest.raises(PagesetError) as caught:
+        live._restore_page_state(
+            None, tuple(sorted((s, m or n) for s, (n, m) in START.items())),
+            {1: {"label": "pear", "message": "I want a pear"}}, 3,
+        )
+    assert caught.value.outcome == errors.UNKNOWN
+    assert fake.undo_presses == 1
+    assert fake.damaged == 0
+    assert fake.page == START
 
 
 @pytest.mark.parametrize("operation", list(OPERATIONS))

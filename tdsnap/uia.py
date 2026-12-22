@@ -124,6 +124,17 @@ def check_cancelled() -> None:
         )
 
 
+def restart_deadline() -> None:
+    """Give the running job its full time again.
+
+    For a job made of steps that are each healthy, such as a batch of pages:
+    what a deadline is for is a step that hangs, not a list that is long.
+    """
+    restart = getattr(_current_job, "restart", None)
+    if restart is not None:
+        restart()
+
+
 class AutomationThread:
     """Run every TD Snap and Grid 3 automation call on one long-lived thread.
 
@@ -151,8 +162,9 @@ class AutomationThread:
         else:
             startup_error = None
         while True:
-            call, outcome, done, cancel = self._jobs.get()
+            call, outcome, done, cancel, restart = self._jobs.get()
             _current_job.cancel = cancel
+            _current_job.restart = restart
             self._running = cancel
             try:
                 if startup_error is not None:
@@ -164,6 +176,7 @@ class AutomationThread:
                 outcome["error"] = exc
             finally:
                 _current_job.cancel = None
+                _current_job.restart = None
                 self._running = None
                 done.set()
         del initializer  # pragma: no cover - the loop never exits
@@ -201,8 +214,17 @@ class AutomationThread:
         outcome = {}
         done = threading.Event()
         cancel = threading.Event()
-        self._jobs.put((call, outcome, done, cancel))
-        if not done.wait(deadline):
+        until = [None]
+
+        def restart():
+            if deadline is not None:
+                until[0] = time.monotonic() + deadline
+
+        restart()
+        self._jobs.put((call, outcome, done, cancel, restart))
+        while not done.wait(None if until[0] is None else until[0] - time.monotonic()):
+            if time.monotonic() < until[0]:
+                continue  # the job began its next step and has its time again
             cancel.set()
             raise PagesetError(
                 "The AAC app stopped responding, so AAC Editor stopped waiting for it.",

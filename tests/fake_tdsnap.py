@@ -5,11 +5,15 @@ the test itself, so a green live suite said nothing about the failure modes in
 docs/reliability/03. This fake replaces only what touches Windows: the page,
 its buttons, edit mode, TD Snap's Undo history and dialogs. The real
 ``apply_page_edits``, ``_failed_edit``, ``_restore_page_state``,
-``_verify_final_layout``, ``apply_batch`` and outcome logic run against it.
+``_content_restored``, ``_verify_final_layout``, ``apply_batch`` and outcome
+logic run against it.
 
 Model
 -----
 - ``page`` maps a slot to ``(label, message)``.
+- A button is published under its spoken message when it has one, as TD Snap
+  does, so changing the label of such a button changes nothing that can be
+  read without opening its editor, and opening an editor needs the foreground.
 - Every UI write the app makes pushes one entry on TD Snap's undo history;
   that is the assumption session T3-1 checks. ``prior_history`` entries model
   the user's own earlier work already on the history: undoing one of those is
@@ -65,6 +69,10 @@ class FakeTDSnap:
         self.inputs_without_foreground = 0
         self.stale_until = -1.0
         self.stale_snapshot = {}
+        self.selected = None
+        self.done_presses = 0
+        # Done is pressed once by the edit itself, before its last check.
+        self.done_before_failure = 1
 
     # -- the clock of the schedule ------------------------------------------
     def tick(self, write=False):
@@ -120,7 +128,9 @@ class FakeTDSnap:
     def fingerprint(self):
         if self.unreadable:
             raise OSError("COM: element not available")
-        return tuple(sorted(self.shown().items()))
+        return tuple(sorted(
+            (slot, message or label) for slot, (label, message) in self.shown().items()
+        ))
 
     # -- Undo ------------------------------------------------------------------
     def press_undo(self):
@@ -171,6 +181,8 @@ def install(monkeypatch, fake: FakeTDSnap):
     def leave(_w):
         if fake.schedule.get("exit") == "exit_fails" and fake.edit_mode:
             raise PagesetError("TD Snap did not leave edit mode.")
+        if fake.edit_mode:
+            fake.done_presses += 1
         fake.edit_mode = False
 
     monkeypatch.setattr(live, "_enter_edit_mode", enter)
@@ -234,15 +246,32 @@ def install(monkeypatch, fake: FakeTDSnap):
 
     monkeypatch.setattr(live, "_verify_page_state", verify)
 
-    def content_restored(_w, content):
+    def named_slots(_w):
         if fake.unreadable:
             raise OSError("COM: element not available")
-        return all(
-            fake.page.get(slot, (None, None))[0] == prior["label"]
-            for slot, prior in (content or {}).items()
-        )
+        return {
+            slot: SimpleNamespace(Name=message or label, slot=slot)
+            for slot, (label, message) in fake.shown().items()
+        }
 
-    monkeypatch.setattr(live, "_content_restored", content_restored)
+    def filled_label_field(_w, label):
+        shown = fake.shown().get(fake.selected, (None, None))
+        return object() if shown[0] == label else None
+
+    def open_editor(window, control):
+        live._require_foreground(window)
+        if fake.unreadable:
+            raise OSError("COM: element not available")
+        fake.selected = control.slot
+
+    def spoken_message(window, control):
+        open_editor(window, control)
+        return True, fake.shown().get(control.slot, (None, None))[1]
+
+    monkeypatch.setattr(live, "_named_slots", named_slots)
+    monkeypatch.setattr(live, "_open_button_editor", open_editor)
+    monkeypatch.setattr(live, "_filled_label_field", filled_label_field)
+    monkeypatch.setattr(live, "_spoken_message", spoken_message)
 
     def find(_root, **criteria):
         if criteria.get("automation_id") == "UndoButton":
@@ -256,7 +285,7 @@ def install(monkeypatch, fake: FakeTDSnap):
     ))
 
 
-def _immediate(callback, message, timeout=8, ignore=()):
+def _immediate(callback, message, timeout=8, ignore=(), min_polls=1):
     value = callback()
     if value:
         return value
