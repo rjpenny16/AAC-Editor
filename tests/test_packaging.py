@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import re
 import subprocess
@@ -201,7 +202,8 @@ def test_project_metadata_is_the_dependency_source_of_truth():
     # Every direct release input is pinned exactly; Dependabot moves the numbers.
     constraints = read("packaging/release-constraints.txt")
     for name in ("pip", "pytest", "pyinstaller", "llama-cpp-python"):
-        assert re.search(rf"^{re.escape(name)}==\d+\.\d+\.\d+$", constraints, re.M), name
+        # Two parts or more: pip itself numbers its feature releases 26.3.
+        assert re.search(rf"^{re.escape(name)}==\d+(\.\d+)+$", constraints, re.M), name
 
     quality_workflow = read(".github/workflows/tests.yml")
     assert "python -m pip_audit ." in quality_workflow
@@ -250,3 +252,57 @@ def test_launch_scripts_never_close_a_running_copy_and_try_the_ai_extra():
         assert ".[ai]" in script, name
         assert "--only-binary llama-cpp-python" in script, name
         assert "-m tdsnap.web" in script, name
+
+
+def test_the_same_suggestion_engine_is_installed_everywhere():
+    """The engine's Windows builds do not all run on the same computers.
+
+    0.3.30 to 0.3.33 and 0.3.38 were compiled for AVX-512, which most laptops
+    lack; 0.3.34 to 0.3.36 were not. An unpinned install took whichever was
+    newest, so suggestions worked or crashed depending on the day.
+    """
+    for name in ("launch.bat", "launch.sh"):
+        script = read(name).replace("\\", "/")
+        assert "--constraint packaging/release-constraints.txt" in script, name
+        # An engine already installed at another version is replaced too.
+        assert "packaging/check_ai_engine.py" in script, name
+    for workflow in ("tests.yml", "package-smoke.yml", "release.yml"):
+        for line in read(f".github/workflows/{workflow}").splitlines():
+            if "pip install" in line and "ai" in line and "llama-cpp" in line:
+                assert "--constraint packaging/release-constraints.txt" in line, line
+
+
+def _script(folder, name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / folder / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_an_engine_at_another_version_is_noticed(monkeypatch):
+    check = _script("packaging", "check_ai_engine")
+    pinned = check.pinned_version()
+    assert re.fullmatch(r"\d+(\.\d+)+", pinned)
+    monkeypatch.setattr(check, "installed_version", lambda: pinned)
+    assert check.main() == 0
+    monkeypatch.setattr(check, "installed_version", lambda: "0.3.38")
+    assert check.main() == 1
+    monkeypatch.setattr(check, "installed_version", lambda: None)
+    assert check.main() == 1
+
+
+def test_an_engine_built_for_newer_processors_only_is_refused():
+    portable = _script("scripts", "check_engine_portability")
+    good = "  10: vfmadd231ps %ymm1,%ymm2,%ymm3\n  18: movaps %xmm0,%xmm1\n"
+    assert portable.avx512_instructions(good) == 0
+    assert portable.avx512_instructions(good + "  20: vaddps %zmm1,%zmm2,%zmm3\n") == 1
+    assert portable.avx512_instructions("  8: vmovups %ymm1{%k1},(%rax)\n") == 1
+    assert "check_engine_portability.py" in read(".github/workflows/tests.yml")
+
+
+def test_the_installed_app_is_asked_for_a_real_suggestion():
+    """The smoke test only started the app, so an engine that crashes on its
+    first request passed it."""
+    smoke = read("packaging/smoke_test.ps1")
+    assert "/api/ai/words" in smoke
+    assert "engine_problem" in smoke

@@ -24,14 +24,16 @@ if ! python3 -c "import flask" 2>/dev/null; then
 fi
 
 # Suggestions need the AI extra (llama-cpp-python), which the installed app
-# bundles. Install a prebuilt copy if one exists for this Python; never
-# compile. If none installs, the suggestions panel says that AI is not
+# bundles. Install the same version, prebuilt, if there is one for this
+# Python; never compile. Other versions are replaced: some only run on newer
+# processors. If none installs, the suggestions panel says that AI is not
 # included when started this way, and everything else works as usual.
-if ! python3 -c "import llama_cpp" 2>/dev/null; then
+if ! python3 packaging/check_ai_engine.py 2>/dev/null; then
     echo "Installing the suggestion engine (optional)..."
-    python3 -m pip install ".[ai]" --only-binary llama-cpp-python --prefer-binary \
+    python3 -m pip install ".[ai]" --constraint packaging/release-constraints.txt \
+        --only-binary llama-cpp-python --prefer-binary \
         --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu >/dev/null 2>&1
-    if ! python3 -c "import llama_cpp" 2>/dev/null; then
+    if ! python3 packaging/check_ai_engine.py 2>/dev/null; then
         echo "Suggestions are not included when AAC Editor is started this way."
         echo "Use the installed app for suggestions. Everything else works."
     fi
