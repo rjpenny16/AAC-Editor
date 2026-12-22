@@ -846,6 +846,12 @@ summary {
 .app-error p { margin: 0.4rem 0 0; }
 .app-error-actions { display: flex; flex-wrap: wrap; gap: 0.65rem; margin-top: 0.85rem; }
 
+/* Revealed by time alone, so it appears even when no script ever loads. */
+.starting-help { visibility: hidden; animation: starting-help 1ms 10s forwards; }
+.starting-help.now { visibility: visible; animation: none; }
+
+@keyframes starting-help { to { visibility: visible; } }
+
 .support-dialog { width: min(44rem, calc(100% - 2rem)); }
 
 /* The import dialog carries a table and one picker per column, so it needs the

@@ -97,6 +97,18 @@
 
 <main class="shell">
 
+  <!-- Shown by the page itself, before any script has run. If a script never
+       arrives, the help below still appears (app.css) and the link still works. -->
+  <section id="step-starting" class="wizard-card" aria-labelledby="starting-heading">
+    <h2 id="starting-heading" tabindex="-1">Starting AAC Editor…</h2>
+    <div id="starting-help" class="starting-help">
+      <p id="starting-problem">This is taking longer than it should.</p>
+      <div class="app-error-actions">
+        <a id="starting-retry" class="btn btn-primary" href="">Try again</a>
+        <button type="button" id="starting-continue" class="btn btn-ghost" hidden>Continue without saved settings</button>
+      </div>
+    </div>
+  </section>
 
   <section id="step-welcome" class="wizard-card" aria-labelledby="welcome-heading" hidden>
     <h2 id="welcome-heading" tabindex="-1">Welcome to AAC Editor</h2>

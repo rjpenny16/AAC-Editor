@@ -14,6 +14,7 @@ import { api } from "./api.js";
 let cache = null; // { preferences, draft, templates, folders } once the first load resolves
 let loading = null; // in-flight GET, so concurrent first callers issue only one
 let loaded = false; // a failed GET is not proof that nothing was saved
+let problem = ""; // why the last load failed, in words a person can act on
 let lastWrite = Promise.resolve(); // preserve the order of autosaves and clears
 
 function orderedWrite(operation) {
@@ -28,6 +29,7 @@ function loadSettings() {
     loading = api("/api/settings")
       .then((data) => {
         loaded = true;
+        problem = "";
         cache = {
           preferences: data.preferences || {},
           draft: data.draft || null,
@@ -37,8 +39,9 @@ function loadSettings() {
         };
         return cache;
       })
-      .catch(() => {
+      .catch((error) => {
         loading = null;
+        problem = error.message;
         if (!cache) cache = { preferences: {}, draft: null, templates: [], folders: {} };
         return cache;
       });
@@ -48,6 +51,11 @@ function loadSettings() {
 
 async function getPreferences() {
   return (await loadSettings()).preferences;
+}
+
+/* Empty once the settings have been read. Unread settings are not empty ones. */
+function settingsProblem() {
+  return problem;
 }
 
 async function getDraft() {
@@ -149,6 +157,6 @@ function settingsReadSucceeded() {
 
 export {
   clearAll, clearDraft, deleteTemplate, draftAutosaveOn, getDraft, getFolders,
-  getPreferences, getTemplates, saveDraft, savePreference, saveTemplate,
+  getPreferences, getTemplates, saveDraft, savePreference, saveTemplate, settingsProblem,
   settingsReadSucceeded,
 };

@@ -2262,7 +2262,9 @@ test.describe('never lose work: settings, drafts, and undo', () => {
       return route.continue();
     });
     await page.goto(BASE_URL);
-    await expect(page.locator('#step-welcome')).toBeVisible();
+    await expect(page.locator('#starting-help')).toContainText('Settings unreadable.');
+    await page.locator('#starting-continue').click();
+    await expect(page.locator('#step-load')).toBeVisible();
     await page.locator('#settings-panel-btn').click();
     await expect(page.locator('#settings-panel-list')).toContainText('Couldn’t read saved data');
     const failed = await page.evaluate(async () => {
@@ -6262,5 +6264,56 @@ test.describe('planned work in an exported file', () => {
     await expect(save).toHaveText('Save edited copy');
     unsaved = false;
     await expect(save).toHaveText('Save again');
+  });
+});
+
+/* The first screen used to stay completely blank until the app's own files and
+ * two requests had all arrived, and for good if any one of them never did. */
+test.describe('starting up', () => {
+  test('says it is starting straight away, then gets out of the way', async ({ page }) => {
+    let answer;
+    const held = new Promise((resolve) => { answer = resolve; });
+    await page.route('**/api/config', async (route) => { await held; await route.continue(); });
+    await page.goto(BASE_URL);
+    await expect(page.locator('#starting-heading')).toBeVisible();
+    await expect(page.locator('#starting-help')).toBeHidden();
+    answer();
+    await expect(page.locator('#step-load')).toBeVisible();
+    await expect(page.locator('#step-starting')).toBeHidden();
+  });
+
+  test('a file that never loads leaves a way to try again, not a blank window', async ({ page }) => {
+    let broken = true;
+    await page.route('**/static/templates.js', (route) => broken ? route.abort() : route.continue());
+    await page.goto(BASE_URL);
+    await expect(page.locator('#starting-help')).toBeVisible({ timeout: 15_000 });
+    broken = false;
+    await page.locator('#starting-retry').click();
+    await expect(page.locator('#step-load')).toBeVisible();
+  });
+
+  test('an app that is not answering is named, with Try again', async ({ page }) => {
+    let broken = true;
+    await page.route('**/api/config', (route) => broken ? route.abort() : route.continue());
+    await page.goto(BASE_URL);
+    await expect(page.locator('#starting-heading')).toHaveText('AAC Editor could not start');
+    await expect(page.locator('#starting-help')).toContainText('not answering');
+    await expect(page.locator('#step-load')).toBeHidden();
+    expect((await new AxeBuilder({ page }).include('#step-starting').analyze()).violations).toEqual([]);
+    broken = false;
+    await page.locator('#starting-retry').click();
+    await expect(page.locator('#step-load')).toBeVisible();
+  });
+
+  test('settings that cannot be read are explained instead of looking like a first run', async ({ page }) => {
+    await page.route('**/api/settings', (route) => fulfillJson(route, {
+      ok: false, error: 'AAC Editor could not read its saved settings just now.',
+    }, 400));
+    await page.goto(BASE_URL);
+    await expect(page.locator('#starting-help')).toContainText('could not read its saved settings');
+    await expect(page.locator('#step-welcome')).toBeHidden();
+    await page.locator('#starting-continue').click();
+    await expect(page.locator('#step-load')).toBeVisible();
+    await expect(page.locator('#step-welcome')).toBeHidden();
   });
 });
