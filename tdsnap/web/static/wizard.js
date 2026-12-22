@@ -9,11 +9,10 @@
 import { state } from "./state.js";
 import { $ } from "./dom.js";
 import { autoFormatTopicRows, firstAvailableSlot, renderWords, updateTopicInputRow } from "./chips.js";
-import { emptyEdits } from "./edits.js";
-import { layoutSettled, loadTargetLayout } from "./connect.js";
+import { layoutSettled, loadTargetLayout, setAsideEdits } from "./connect.js";
 import { clearDraft, takePendingResume } from "./draft.js";
 import {
-  loadParentCapacity, suggestParentWithRoom, titleOf, updatePlacementRecommendation,
+  loadParentCapacity, renderParents, suggestParentWithRoom, titleOf, updatePlacementRecommendation,
 } from "./parents.js";
 
 /* ---------- helpers ---------- */
@@ -59,9 +58,11 @@ function updateProgress(step) {
    them via title and destination when creating a page) so this is the one
    place robust to all of them — applied once, the moment a resumed draft has
    somewhere to land. */
+/* Returns true when it has shown a step of its own: a page that was going to be
+   created goes back to its name rather than into the page that is open. */
 function applyPendingDraftResume() {
   const draft = takePendingResume();
-  if (!draft) return;
+  if (!draft) return false;
   // The stored draft uses the request-shaped `symbol_query`; state.words uses
   // the camel-cased field the editor reads and writes.
   state.words = draft.items.map(({ symbol_query: query, ...item }) => ({
@@ -72,13 +73,45 @@ function applyPendingDraftResume() {
   if (draft.active_fn) setActiveFn(draft.active_fn, false);
   renderWords();
   void clearDraft();
+  if (draft.operation === "new") {
+    $("title-input").value = draft.title || "";
+    startNewPage(state.wizardStep === "destination" ? "destination" : "items");
+    return true;
+  }
+  returnToDraftPage(draft);
+  return false;
+}
+
+/* The buttons were planned for one page. Open it, or say that they are now
+   headed somewhere else: they used to land on whichever page was open. */
+function returnToDraftPage(draft) {
+  const wanted = (draft.target_page || "").trim();
+  const folded = wanted.toLocaleLowerCase();
+  const open = titleOf(state.parentId) || "";
+  if (!wanted || folded === open.trim().toLocaleLowerCase()) return;
+  const page = state.pages.find((item) => item.title.trim().toLocaleLowerCase() === folded);
+  if (!page) {
+    $("chip-note").textContent =
+      `These buttons were planned for “${wanted}”, which isn’t here. They will go on “${open}” `
+      + "unless you choose another page.";
+    return;
+  }
+  state.parentId = page.id;
+  state.parentTouched = true;
+  renderParents("");
+  loadTargetLayout(page.title).catch((error) => {
+    showBuildError("Couldn’t load the selected page.", [error.message]);
+  });
 }
 
 function show(step, focus = true) {
   if (step === "load") step = "connect";
   state.wizardStep = step;
   document.body.dataset.step = step;
-  if (step === "items") applyPendingDraftResume();
+  // An exported file starts on its page picker, so a draft lands there: that is
+  // where the page it was for can be chosen for it.
+  const landsDraft = step === "items" || (step === "destination" && state.mode === "file");
+  if (landsDraft && applyPendingDraftResume()) return;
 
   const buildSteps = ["title", "destination", "items"];
   $("step-welcome").hidden = step !== "welcome";
@@ -144,7 +177,7 @@ function setOperation(operation) {
   if (!keepParent) state.parentFree = null;
   if (!existing) {
     state.availableSlots = null;
-    state.pageEdits = emptyEdits();
+    setAsideEdits();
     state.canEditExisting = false;
   }
   updateProgress(state.wizardStep);
@@ -203,7 +236,6 @@ function prepareGrid3NewGrid() {
   ).slice(1);
   state.grid3Cells = [];
   state.canEditExisting = false;
-  state.pageEdits = { changes: [], removals: [], moves: [] };
   state.words.forEach((item) => {
     if (!state.availableSlots.includes(item.slot)) item.slot = firstAvailableSlot(item.fn);
   });

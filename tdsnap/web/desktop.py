@@ -22,6 +22,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 import zipfile
 import zlib
@@ -50,6 +51,7 @@ class NativeApi:
         # js_api object by walking it, and walking into the Window reaches its
         # .NET controls from a background thread, which hangs the whole app.
         self._window = None  # set once the window exists
+        self._allow_close = lambda: None  # set with it; see _guard_closing
         self.port = port
 
     def open_pageset(self):
@@ -130,7 +132,9 @@ class NativeApi:
                 }
             # The elevated child waits for this server to release the normal
             # port. Destroying the window follows the same clean shutdown path
-            # as the user closing it.
+            # as the user closing it. The user has just agreed to this one, so
+            # it is not asked about again.
+            self._allow_close()
             threading.Timer(0.25, self._window.destroy).start()
             return {"ok": True, "restarting": True}
         except (AttributeError, OSError) as exc:
@@ -174,31 +178,79 @@ def _bring_to_front(window) -> None:
         pass
 
 
-def _closing_allowed(window) -> bool:
-    """Whether the window may close now (REL-007).
+# A second press of the close button this long after the first is a decision,
+# not a double-click, and closes the window even if the page never answered.
+CLOSE_AGAIN_SECONDS = 2
+
+
+class _CloseGuard:
+    """Decides whether the window may close (REL-007).
 
     Closing the window stops the server and its daemon automation thread, so
     closing mid-edit used to abandon TD Snap or Grid 3 wherever the sequence
     had got to. While an edit runs the close is cancelled and the page says
-    why; it can be closed as soon as the edit finishes.
+    why; it can be closed as soon as the edit finishes. Otherwise the page is
+    asked first, because the buttons somebody has planned live only there.
+
+    pywebview calls this on the window's own thread, and running a script waits
+    for that same thread. Talking to the page from here therefore froze the
+    whole app, so it is always done from another thread, after the close has
+    been cancelled.
     """
-    reason = server.busy_reason()
-    if reason is None:
-        return True
-    with contextlib.suppress(Exception):
-        window.evaluate_js(
-            "window.aacCloseBlocked && window.aacCloseBlocked(" + json.dumps(reason) + ")"
-        )
-    return False
+
+    def __init__(self, window):
+        self._window = window
+        self._allowed = False
+        self._asked_at = None
+
+    def allow(self) -> None:
+        """Let the next close through without asking the page."""
+        self._allowed = True
+
+    def __call__(self) -> bool:
+        reason = server.busy_reason()
+        if reason is not None:
+            self._elsewhere(lambda: self._window.evaluate_js(
+                "window.aacCloseBlocked && window.aacCloseBlocked(" + json.dumps(reason) + ")"
+            ))
+            return False
+        now = time.monotonic()
+        if self._allowed:
+            return True
+        if self._asked_at is None:
+            self._asked_at = now
+            self._elsewhere(self._ask_page)
+            return False
+        return now - self._asked_at >= CLOSE_AGAIN_SECONDS
+
+    def _ask_page(self) -> None:
+        answer = None
+        # A page that cannot be asked must not keep the window open for ever.
+        with contextlib.suppress(Exception):
+            answer = self._window.evaluate_js("!window.aacMayClose || window.aacMayClose()")
+        self._asked_at = None
+        if answer is False:
+            return
+        self.allow()
+        self._window.destroy()
+
+    @staticmethod
+    def _elsewhere(action) -> None:
+        def run():
+            with contextlib.suppress(Exception):
+                action()
+        threading.Thread(target=run, daemon=True).start()
 
 
-def _guard_closing(window) -> None:
-    events = getattr(window, "events", None)
-    closing = getattr(events, "closing", None)
-    if closing is None:
-        return
-    with contextlib.suppress(Exception):
-        closing += lambda: _closing_allowed(window)
+def _guard_closing(window):
+    """Install the close guard; returns what lets the next close through."""
+    guard = _CloseGuard(window)
+    closing = getattr(getattr(window, "events", None), "closing", None)
+    if closing is not None:
+        with contextlib.suppress(Exception):
+            # pywebview counts a handler's parameters, so it gets a plain function.
+            closing += lambda: guard()
+    return guard.allow
 
 
 def run_desktop(
@@ -256,7 +308,7 @@ def _run_desktop_holding_lock(webview, port, initial_provider) -> None:
         )
         api._window = window
         server.set_focus_handler(lambda: _bring_to_front(window))
-        _guard_closing(window)
+        api._allow_close = _guard_closing(window)
         _lock_down_webview(webview)
         # private_mode keeps the embedded browser from leaving anything behind: no
         # cookies, no local storage, no cache. Its profile is deleted when the window

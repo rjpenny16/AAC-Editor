@@ -57,6 +57,10 @@ const state = {
   // Built by edits.js rather than written out here, so a new kind of edit can
   // never be missing from the one copy nothing resets.
   pageEdits: emptyEdits(),
+  // Pending edits to pages that are not open right now, by page. Leaving a page,
+  // or failing to read it, sets its edits aside here instead of dropping them;
+  // opening the page again puts them back. See setAsideEdits in connect.js.
+  heldEdits: {},
   // Whether this connection can change, move, or remove what is already on the
   // page: TD Snap live, on an existing page, whose stored content AAC Editor
   // could actually read. Anything less and existing buttons stay locked.

@@ -11,15 +11,15 @@ import { api } from "./api.js";
 import { clearGroundingSource, clearSuggestions } from "./ai.js";
 import { clearUndoHistory, renderWords } from "./chips.js";
 import {
-  loadTargetLayout, refreshDetectedPages, rememberFileSession, selectProvider, stopLiveMonitor,
-  syncFileSave,
+  confirmFileSaved, forgetPageEdits, loadTargetLayout, refreshDetectedPages, rememberFileSession,
+  selectProvider, stopLiveMonitor, syncFileSave,
 } from "./connect.js";
 import { clearDraft } from "./draft.js";
 import { emptyEdits, undoAvailable } from "./edits.js";
 import { clearQueue, renderBatchOutcome } from "./queue.js";
 import { forget as forgetVocabulary } from "./vocabulary.js";
 import { parentFilter, renderParents, titleOf } from "./parents.js";
-import { hasUnsavedWork, recordError } from "./support.js";
+import { hasComposition, hasUnsavedWork, recordError } from "./support.js";
 import { successHeading, unverifiedText } from "./outcomes.js";
 import { setOperation, setPageStyle, show, showBuildError } from "./wizard.js";
 
@@ -93,14 +93,21 @@ function renderUndoControl() {
     : "";
 }
 
+/* The saved draft and the chip undo history describe the buttons being planned,
+   so they go once those are applied and not before: after an undo or an import
+   there can still be a half-built page waiting. */
+function settleComposition() {
+  if (hasComposition()) return;
+  clearUndoHistory();
+  void clearDraft();
+}
+
 function renderResult(title, data, operation = state.operation, parentTitle = titleOf(state.parentId)) {
   $("review-state").hidden = true;
   $("success-state").hidden = false;
-  state.applied = true;
   if (state.mode === "file") state.fileUnsaved = true;
   syncFileSave();
-  clearUndoHistory();
-  void clearDraft();
+  settleComposition();
   const product = state.provider === "grid3" ? "Grid 3" : "TD Snap";
   const cellWord = state.provider === "grid3" || state.fileFormat === "gridset" ? "cells" : "vocabulary";
   // REL-014: the heading follows the server's outcome. A success heading is
@@ -206,9 +213,7 @@ function renderBatchResult(data) {
 
   $("review-state").hidden = true;
   $("success-state").hidden = false;
-  state.applied = applied.length > 0;
-  clearUndoHistory();
-  void clearDraft();
+  settleComposition();
   const needsCheck = ["partial", "unknown"].includes(data.outcome);
   $("result-eyebrow").textContent = needsCheck
     ? "Check TD Snap"
@@ -220,7 +225,11 @@ function renderBatchResult(data) {
       : `Done — ${pages} page${pages === 1 ? " was" : "s were"} updated in TD Snap`;
   const stoppedOn = results.find((result) =>
     ["partial", "unknown"].includes(result.outcome));
-  $("result-sub").textContent = stoppedOn
+  const queued = state.queue.length
+    ? ` ${state.queue.length === 1 ? "The page that was not applied is" : "The pages that were not applied are"} `
+      + "still in the queue, to change or try again."
+    : "";
+  $("result-sub").textContent = (stoppedOn
     ? `The run stopped at “${stoppedOn.page}”, which may be changed. Look at that page in `
       + "TD Snap before doing anything else. Every queued page is listed below."
     : !applied.length
@@ -229,7 +238,7 @@ function renderBatchResult(data) {
       ? "Every queued page is listed below with what happened to it. The pages that "
         + "were not applied are unchanged in TD Snap."
       : `${applied.map((result) => `“${result.page}”`).join(", ")} `
-        + `${applied.length === 1 ? "was" : "were"} updated. Nothing else changed.`;
+        + `${applied.length === 1 ? "was" : "were"} updated. Nothing else changed.`) + queued;
 
   renderUndoControl();
   $("edit-count").textContent =
@@ -281,10 +290,10 @@ function renderBatchResult(data) {
 }
 
 $("file-save-btn").addEventListener("click", async (event) => {
-  // The browser download starts from the link itself; the server notes it.
+  // The browser download starts from the link itself; the server notes it once
+  // the whole file has gone.
   if (state.mode === "file" && !state.native) {
-    state.fileUnsaved = false;
-    syncFileSave();
+    void confirmFileSaved();
   }
   if (state.mode !== "file" || !state.native || !window.pywebview?.api?.save_pageset) return;
   event.preventDefault();
@@ -308,7 +317,28 @@ $("file-save-btn").addEventListener("click", async (event) => {
   }
 });
 
+/* Back to buttons that were planned before an undo, a batch, or an import, and
+   were not part of it. */
+async function returnToComposition() {
+  state.pendingEdit = null;
+  if (state.operation === "existing") {
+    try {
+      await loadTargetLayout(
+        state.provider === "grid3" ? state.currentPage : titleOf(state.parentId));
+    } catch (error) {
+      showBuildError("Couldn’t load the selected page.", [error.message]);
+    }
+  }
+  renderParents("");
+  renderWords();
+  show("items");
+}
+
 $("another-btn").addEventListener("click", async () => {
+  if (hasComposition()) {
+    await returnToComposition();
+    return;
+  }
   clearUndoHistory();
   $("word-input").value = "";
   state.words = [];
@@ -442,7 +472,7 @@ function resetConnection() {
   syncFileSave();
   state.filename = "";
   state.words = [];
-  state.pageEdits = emptyEdits();
+  forgetPageEdits();
   state.canEditExisting = false;
   state.applied = false;
   state.parentId = null;

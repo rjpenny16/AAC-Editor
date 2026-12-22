@@ -14,6 +14,7 @@ import os
 import socket
 import sqlite3
 import sys
+import threading
 import time
 import webbrowser
 from types import SimpleNamespace
@@ -1425,7 +1426,7 @@ def test_saving_the_edited_copy_makes_its_session_closable(client, seeded_source
     summary = client.get(f"/api/pageset/{session_id}", headers=token_headers()).get_json()
     assert summary["unsaved"] is True and summary["edits"] == 1
 
-    assert client.get(f"/api/pageset/{session_id}/download").status_code == 200
+    assert client.get(f"/api/pageset/{session_id}/download", buffered=True).status_code == 200
     summary = client.get(f"/api/pageset/{session_id}", headers=token_headers()).get_json()
     assert summary["unsaved"] is False
 
@@ -1621,7 +1622,7 @@ def test_quit_with_unsaved_file_edits_asks_first_and_keeps_them(client, monkeypa
 
 def test_a_saved_session_is_removed_at_exit_and_not_offered(client, seeded_source):
     session_id, record = _edited_session(client, seeded_source)
-    client.get(f"/api/pageset/{session_id}/download", headers=token_headers())
+    assert client.get(f"/api/pageset/{session_id}/download", headers=token_headers()).data
     assert server.cleanup_sessions() == 0
     assert not os.path.isdir(record["dir"])
     assert server.recoverable_sessions() == []
@@ -1630,7 +1631,7 @@ def test_a_saved_session_is_removed_at_exit_and_not_offered(client, seeded_sourc
 def test_the_saved_flag_survives_a_rebuilt_session(client, seeded_source):
     """REL-021: a rebuilt session always claimed unsaved changes."""
     session_id, _record = _edited_session(client, seeded_source)
-    client.get(f"/api/pageset/{session_id}/download", headers=token_headers())
+    assert client.get(f"/api/pageset/{session_id}/download", headers=token_headers()).data
     server._sessions.clear()
     rebuilt = client.get(f"/api/pageset/{session_id}", headers=token_headers()).get_json()
     assert rebuilt["unsaved"] is False
@@ -1725,3 +1726,161 @@ def test_reads_of_a_working_copy_wait_for_an_edit_to_finish(client, seeded_sourc
     record["lock"].release()
     reader.join(5)
     assert finished == [200]
+
+
+def _age(record, seconds):
+    then = time.time() - seconds
+    record["last_access"] = then
+    os.utime(record["dir"], (then, then))
+
+
+def test_an_open_session_with_unsaved_edits_outlives_a_day(client, seeded_source):
+    """Left open over a weekend, the edited copy used to be deleted on return."""
+    session_id, record = _edited_session(client, seeded_source)
+    _age(record, 3 * 24 * 3600)
+    assert client.get(f"/api/pageset/{session_id}", headers=token_headers()).status_code == 200
+    assert os.path.isdir(record["dir"])
+
+
+def test_an_untouched_session_still_expires_after_a_day(client, seeded_source):
+    session_id = upload(client, seeded_source).get_json()["session_id"]
+    record = server._session_record(session_id)
+    _age(record, 2 * 24 * 3600)
+    assert client.get(f"/api/pageset/{session_id}", headers=token_headers()).status_code == 400
+    assert not os.path.isdir(record["dir"])
+
+
+def test_the_stale_sweep_spares_an_open_session_with_unsaved_edits(client, seeded_source):
+    """Opening a second file runs the sweep, which deleted the first one's edits."""
+    session_id, record = _edited_session(client, seeded_source)
+    _age(record, 2 * 24 * 3600)
+    server.cleanup_stale_sessions()
+    assert os.path.isdir(record["dir"])
+    assert session_id in server._sessions
+
+
+def test_a_download_that_never_finished_is_not_a_save(client, seeded_source):
+    session_id, record = _edited_session(client, seeded_source)
+    response = client.get(f"/api/pageset/{session_id}/download", buffered=False)
+    response.close()  # the browser went away
+    assert server._has_unsaved_edits(record)
+
+    client.head(f"/api/pageset/{session_id}/download")
+    assert server._has_unsaved_edits(record)
+
+    response = client.get(f"/api/pageset/{session_id}/download")
+    with open(os.path.join(record["dir"], "current"), "rb") as handle:
+        assert response.data == handle.read()
+    assert not server._has_unsaved_edits(record)
+
+
+def test_an_edit_made_during_a_download_is_still_unsaved(client, seeded_source):
+    session_id, record = _edited_session(client, seeded_source)
+    response = client.get(f"/api/pageset/{session_id}/download", buffered=False)
+    record["edits"] += 1
+    assert response.data
+    assert server._has_unsaved_edits(record)
+
+
+# ---------------------------------------------------------------------------
+# Closing the app's own window
+
+
+class _WebviewWindow:
+    """Closes the way pywebview's Windows window does.
+
+    ``closing`` runs on the window's own thread, and ``evaluate_js`` waits for
+    that same thread, so a script evaluated from the handler never returns.
+    """
+
+    def __init__(self, answer=True):
+        self.ui_thread = threading.current_thread()
+        self.answer = answer
+        self.scripts = []
+        self.closed = threading.Event()
+        self.asked = threading.Event()
+        self.handler = None
+        self.events = SimpleNamespace(closing=self)
+
+    def __iadd__(self, handler):
+        self.handler = handler
+        return self
+
+    def evaluate_js(self, script):
+        assert threading.current_thread() is not self.ui_thread, "this would freeze the window"
+        self.scripts.append(script)
+        self.asked.set()
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer() if callable(self.answer) else self.answer
+
+    def destroy(self):
+        self.press_close()
+
+    def press_close(self):
+        if self.handler() is not False:
+            self.closed.set()
+
+
+def test_closing_during_an_edit_says_why_without_freezing(monkeypatch):
+    window = _WebviewWindow()
+    desktop._guard_closing(window)
+    monkeypatch.setattr(server, "busy_reason", lambda: "An edit is running.")
+    window.press_close()
+    assert window.asked.wait(5)
+    assert "An edit is running." in window.scripts[0]
+    assert not window.closed.is_set()
+
+    monkeypatch.setattr(server, "busy_reason", lambda: None)
+    window.press_close()
+    assert window.closed.wait(5)
+
+
+def test_closing_asks_the_page_about_unsaved_work_first():
+    window = _WebviewWindow(answer=False)
+    desktop._guard_closing(window)
+    window.press_close()
+    assert window.asked.wait(5)
+    assert "aacMayClose" in window.scripts[0]
+    assert not window.closed.wait(0.2)
+
+    window.answer = True
+    window.press_close()
+    assert window.closed.wait(5)
+
+
+def test_a_page_that_stopped_answering_cannot_keep_the_window_open(monkeypatch):
+    hung = threading.Event()
+    window = _WebviewWindow(answer=lambda: hung.wait(10))
+    clock = [100.0]
+    monkeypatch.setattr(desktop.time, "monotonic", lambda: clock[0])
+    desktop._guard_closing(window)
+    window.press_close()
+    assert window.asked.wait(5)
+    window.press_close()  # a double-click is not a second decision
+    assert not window.closed.is_set()
+    clock[0] += 5
+    window.press_close()
+    assert window.closed.is_set()
+    hung.set()
+
+
+def test_a_page_that_cannot_be_asked_does_not_block_closing():
+    window = _WebviewWindow(answer=RuntimeError("no page"))
+    desktop._guard_closing(window)
+    window.press_close()
+    assert window.closed.wait(5)
+
+
+def test_the_administrator_restart_closes_without_asking(monkeypatch):
+    window = _WebviewWindow(answer=False)
+    monkeypatch.setattr(desktop.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(
+        shell32=SimpleNamespace(ShellExecuteW=lambda *_a: 42)), raising=False)
+    monkeypatch.setattr(
+        desktop.threading, "Timer", lambda _delay, callback: SimpleNamespace(start=callback))
+    api = desktop.NativeApi(8765)
+    api._window = window
+    api._allow_close = desktop._guard_closing(window)
+    assert api.restart_elevated_for_grid3()["ok"]
+    assert window.closed.is_set() and window.scripts == []

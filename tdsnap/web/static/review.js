@@ -17,7 +17,7 @@ import {
 } from "./edits.js";
 import { parentFilter, renderParents, titleOf } from "./parents.js";
 import { placementSlots, renderPreview } from "./preview.js";
-import { clearQueue, syncQueueControls } from "./queue.js";
+import { keepUnapplied, syncQueueControls } from "./queue.js";
 import { renderBatchResult, renderResult } from "./result.js";
 import { failureHeading, failureLines } from "./outcomes.js";
 import { FUNCTIONS } from "./state.js";
@@ -482,6 +482,13 @@ $("confirm-update-btn").addEventListener("click", async () => {
       },
       body: JSON.stringify(pending.payload),
     }, 0);
+    // Only this screen's own edit carries what is planned in the Build step. An
+    // undo, a batch, or an import leaves that work exactly as unfinished as it
+    // was, so it is not marked as applied and is still there afterwards.
+    if (!pending.kind) {
+      state.applied = true;
+      state.pageEdits = emptyEdits();
+    }
     // A batch is several edits; counting it as one would understate the
     // session, and a batch that applied nothing must not count as one either.
     state.edits = data.edits
@@ -498,7 +505,7 @@ $("confirm-update-btn").addEventListener("click", async () => {
     }
     // Grid 3 is left showing whichever grid the edit ended on — the new grid
     // after creating one — and that grid is the only page the app can offer.
-    if (state.provider === "grid3") {
+    if (state.provider === "grid3" && !(undoing && state.operation === "new")) {
       try {
         await followGrid3Page();
       } catch {
@@ -508,11 +515,10 @@ $("confirm-update-btn").addEventListener("click", async () => {
     // A batch reports per page rather than as one edit, so it renders its own
     // outcome list and then finishes through the ordinary result screen.
     if (batching) {
-      // Every queued page has now been reported on — applied, refused, failed,
-      // or explicitly not attempted — so nothing is left waiting silently.
-      clearQueue();
+      // What was applied is done with. A page that was refused, failed, or never
+      // tried is still reviewed work held nowhere else, so it stays queued.
+      keepUnapplied(data.results || []);
       // The page still open may well have been one of the pages just written.
-      state.pageEdits = emptyEdits();
       try {
         await loadTargetLayout(titleOf(state.parentId));
       } catch {
@@ -523,12 +529,11 @@ $("confirm-update-btn").addEventListener("click", async () => {
       show("result");
       return;
     }
-    // An undo has just rewritten the page it was reviewed against, so the
-    // pending edits and the layout behind them are both stale.
+    // An undo has just rewritten the page it was reviewed against, so the layout
+    // is stale. Reading it again also drops any planned change it overtook.
     if (undoing) {
-      state.pageEdits = emptyEdits();
       try {
-        await loadTargetLayout(pending.displayTitle);
+        await loadTargetLayout(state.applied ? pending.displayTitle : titleOf(state.parentId));
       } catch {
         // The undo is already verified; the next poll or reconnect re-reads it.
       }

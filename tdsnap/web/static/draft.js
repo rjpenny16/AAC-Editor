@@ -150,7 +150,8 @@ async function initDraftRecovery() {
         void settleOfferedDraft();
         // Already on the items step (connected before answering the banner):
         // show() won't run again to pick it up, so land it now.
-        if (state.wizardStep === "items") {
+        if (state.wizardStep === "items"
+          || (state.wizardStep === "destination" && state.mode === "file")) {
           applyPendingDraftResume();
           return;
         }

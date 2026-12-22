@@ -9,7 +9,7 @@ import { state } from "./state.js";
 import { $, setBusy, setActivity, setPreviewBusy } from "./dom.js";
 import { api, userRequestInFlight } from "./api.js";
 import { renderWords } from "./chips.js";
-import { emptyEdits, reconcile } from "./edits.js";
+import { countEdits, emptyEdits, reconcile } from "./edits.js";
 import { parentFilter, parentSelect, renderParents, titleOf } from "./parents.js";
 import { savePreference } from "./settings.js";
 import { createLiveWatch } from "./livewatch.js";
@@ -211,7 +211,6 @@ async function followGrid3Page() {
     `Connected to “${data.page}” in ${data.grid_set} · ${data.grid.cols}×${data.grid.rows} grid`;
   $("preview-live-text").textContent = `Grid 3 · ${data.page}`;
   setOperation("existing");
-  state.pageEdits = emptyEdits();
   return loadTargetLayout(data.page);
 }
 
@@ -311,9 +310,35 @@ $("header-save-btn").addEventListener("click", (event) => {
     $("file-save-btn").click();
     return;
   }
-  state.fileUnsaved = false;
-  syncFileSave();
+  void confirmFileSaved();
 });
+
+/* The browser saves the download itself and says nothing about how it went, so
+   the copy counts as saved once the server has sent the whole file. A download
+   that was cancelled or blocked leaves the edits marked as unsaved. */
+const SAVE_CHECKS = 40;
+
+async function confirmFileSaved() {
+  const session = state.sessionId;
+  const edits = state.edits;
+  for (let attempt = 0; attempt < SAVE_CHECKS; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    if (state.sessionId !== session || state.edits !== edits || !state.fileUnsaved) return;
+    try {
+      const data = await api(
+        `/api/pageset/${encodeURIComponent(session)}`, { background: true },
+      );
+      if (state.sessionId !== session || state.edits !== edits) return;
+      if (!data.unsaved) {
+        state.fileUnsaved = false;
+        syncFileSave();
+        return;
+      }
+    } catch {
+      // Not knowing is not the same as saved; ask again.
+    }
+  }
+}
 
 function showFileResumeNote(data) {
   syncFileSave();
@@ -349,7 +374,7 @@ async function useFileSession(data) {
   state.parentTouched = false;
   state.words = [];
   state.existingButtons = [];
-  state.pageEdits = emptyEdits();
+  forgetPageEdits();
   state.canEditExisting = false;
   state.availableSlots = null;
   state.layoutFingerprint = null;
@@ -607,6 +632,35 @@ async function layoutSettled() {
   }
 }
 
+/* Changes, moves, and removals belong to the page they were planned on. When
+   that page is left, or cannot be read just now, they are set aside under its
+   name and come back when it is opened again. They used to be dropped, without
+   a word, whenever TD Snap showed another page or one read failed. */
+function setAsideEdits() {
+  const page = state.layoutPage;
+  const count = countEdits(state.pageEdits);
+  const kept = page !== null && count > 0 && !state.applied;
+  if (kept) state.heldEdits[page] = state.pageEdits;
+  state.pageEdits = emptyEdits();
+  state.layoutPage = null;
+  if (!kept) return "";
+  return `Your ${count} planned change${count === 1 ? "" : "s"} to “${titleOf(page)}” `
+    + `${count === 1 ? "is" : "are"} kept. Open that page again to finish `
+    + `${count === 1 ? "it" : "them"}.`;
+}
+
+function takeBackEdits(page) {
+  const edits = state.heldEdits[page];
+  delete state.heldEdits[page];
+  return edits || emptyEdits();
+}
+
+function forgetPageEdits() {
+  state.pageEdits = emptyEdits();
+  state.heldEdits = {};
+  state.layoutPage = null;
+}
+
 async function loadTargetLayout(pageName, currentOnly = false) {
   if (state.operation !== "existing" || (!pageName && !currentOnly)) return null;
   const request = ++layoutRequest;
@@ -636,8 +690,16 @@ async function loadTargetLayout(pageName, currentOnly = false) {
         state.parentId !== target || state.sessionId !== session || state.provider !== provider) {
       return null;
     }
-    if (state.layoutPage !== data.page) state.pageEdits = emptyEdits();
-    state.layoutPage = data.page;
+    // An exported file can hold two pages with one title, so its pages are
+    // told apart by number; a live page is its title.
+    const page = state.mode === "file" ? String(state.parentId) : data.page;
+    if (state.layoutPage !== page) {
+      const note = setAsideEdits();
+      state.pageEdits = takeBackEdits(page);
+      // Edits that are back on screen need no reminder.
+      if (note || countEdits(state.pageEdits)) $("chip-note").textContent = note;
+    }
+    state.layoutPage = page;
     state.grid = data.grid;
     state.existingButtons = data.buttons || [];
     state.availableSlots = data.free_slots || [];
@@ -657,9 +719,9 @@ async function loadTargetLayout(pageName, currentOnly = false) {
     if (state.provider === "grid3" && "undo" in data) state.lastEdit = data.undo;
     // Drop any pending edit whose button moved, was renamed, or stopped being
     // eligible while the live page was being followed.
-    state.pageEdits = state.canEditExisting
-      ? reconcile(state.pageEdits, state.existingButtons)
-      : emptyEdits();
+    if (state.canEditExisting) {
+      state.pageEdits = reconcile(state.pageEdits, state.existingButtons);
+    } else setAsideEdits();
     $("parent-capacity").classList.remove("error");
     $("parent-capacity").textContent = data.free_slots.length
       ? `${data.free_slots.length} empty space${data.free_slots.length === 1 ? "" : "s"} ` +
@@ -682,7 +744,7 @@ async function loadTargetLayout(pageName, currentOnly = false) {
     state.grid3Cells = [];
     state.layoutFingerprint = null;
     state.canEditExisting = false;
-    state.pageEdits = emptyEdits();
+    setAsideEdits();
     $("parent-capacity").classList.add("error");
     $("parent-capacity").textContent = "The layout could not be loaded.";
     renderWords();
@@ -769,16 +831,19 @@ async function syncLivePreview() {
     noteLiveOk();
     if (!status.page || status.page === state.currentPage) return;
     const previousPage = state.currentPage;
+    const note = $("chip-note");
+    note.textContent = "";
     const layout = await loadTargetLayout("", true);
     if (!layout) return;
     // Planned words follow the page open in TD Snap. Say so, rather than
     // letting words meant for one page quietly land on another.
     if (state.words.length && layout.page !== previousPage) {
       const count = state.words.length;
-      $("chip-note").textContent =
+      note.textContent = (
         `TD Snap is now showing “${layout.page}”, so your ${count} planned ` +
         `button${count === 1 ? "" : "s"} will go there. Go back to ` +
-        `“${previousPage}” in TD Snap to add them to that page instead.`;
+        `“${previousPage}” in TD Snap to add them to that page instead. ${note.textContent}`
+      ).trim();
     }
     state.currentPage = layout.page;
     state.parentId = layout.page;
@@ -803,6 +868,7 @@ async function syncLivePreview() {
 }
 
 export {
-  checkLiveAgain, followGrid3Page, layoutSettled, loadTargetLayout, refreshDetectedPages, rememberFileSession,
-  resumeFileSession, selectProvider, stopLiveMonitor, syncFileSave,
+  checkLiveAgain, confirmFileSaved, followGrid3Page, forgetPageEdits, layoutSettled,
+  loadTargetLayout, refreshDetectedPages, rememberFileSession, resumeFileSession, selectProvider,
+  setAsideEdits, stopLiveMonitor, syncFileSave,
 };

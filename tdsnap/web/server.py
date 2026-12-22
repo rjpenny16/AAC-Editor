@@ -601,10 +601,16 @@ def _has_unsaved_edits(session: dict) -> bool:
     return session.get("edits", 0) > session.get("saved_edits", 0)
 
 
-def _mark_saved(session: dict) -> None:
-    """Record that everything so far was saved, on disk as well as in memory,
-    so a rebuilt session does not claim unsaved changes (REL-021)."""
-    session["saved_edits"] = session.get("edits", 0)
+def _max_age(session: dict) -> int:
+    """How long an idle session is kept: unsaved edits are the only copy there is."""
+    return UNSAVED_MAX_AGE if _has_unsaved_edits(session) else SESSION_MAX_AGE
+
+
+def _mark_saved(session: dict, edits: Optional[int] = None) -> None:
+    """Record that everything so far (or the first *edits* edits) was saved, on
+    disk as well as in memory, so a rebuilt session does not claim unsaved
+    changes (REL-021)."""
+    session["saved_edits"] = session.get("edits", 0) if edits is None else edits
     with contextlib.suppress(OSError, KeyError):
         atomic_write(
             os.path.join(session["dir"], "saved.json"),
@@ -818,7 +824,7 @@ def _session_record(session_id: str) -> dict:
         session = _rehydrate_session(session_id)
     if session is None:
         raise PagesetError("Unknown or expired session; re-upload the file.")
-    if time.time() - session.get("last_access", 0) > SESSION_MAX_AGE:
+    if time.time() - session.get("last_access", 0) > _max_age(session):
         release_session(session_id)
         raise PagesetError("Unknown or expired session; re-upload the file.")
     session["last_access"] = time.time()
@@ -2266,14 +2272,33 @@ def download(session_id):
     if not os.path.exists(current):
         raise PagesetError("Nothing to download; re-upload the file.")
     session = _session_record(session_id)
-    _mark_saved(session)
+    edits = session.get("edits", 0)
     base, ext = os.path.splitext(session["filename"])
-    return send_file(
+    response = send_file(
         current,
         as_attachment=True,
         download_name=f"{base}.edited{ext or _default_extension(session_id)}",
         mimetype="application/octet-stream",
+        # Always the whole file: a partial answer could not count as a save.
+        conditional=False,
     )
+    # Saved means sent. Counting it as saved before the first byte left meant a
+    # cancelled download let the edited copy be deleted as finished with.
+    response.direct_passthrough = False
+    response.response = _sent_in_full(
+        response.response, lambda: _mark_saved(session, edits))
+    return response
+
+
+def _sent_in_full(chunks, done):
+    """*chunks*, then *done()*, unless the reader went away first."""
+    try:
+        yield from chunks
+    finally:
+        close = getattr(chunks, "close", None)
+        if close is not None:
+            close()
+    done()
 
 
 # ---------------------------------------------------------------------------
@@ -2824,6 +2849,14 @@ def cleanup_stale_sessions(max_age: int = SESSION_MAX_AGE) -> None:
                         session_id for session_id, session in _sessions.items()
                         if session.get("dir") == path
                     ]
+                    # An open copy is not "recoverable", so its own age limit
+                    # applies: opening a second file used to delete the edits
+                    # in the first one after a day.
+                    if any(
+                        time.time() - os.path.getmtime(path) < _max_age(_sessions[session_id])
+                        for session_id in expired
+                    ):
+                        continue
                     for session_id in expired:
                         _sessions.pop(session_id, None)
                 shutil.rmtree(path, ignore_errors=True)

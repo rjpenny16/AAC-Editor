@@ -10,7 +10,7 @@ import {
   checkLiveAgain, rememberFileSession, resumeFileSession, selectProvider,
 } from "./connect.js";
 import { renderPreview } from "./preview.js";
-import { hasUnsavedWork } from "./support.js";
+import { plannedWorkWarning } from "./support.js";
 import { getPreferences } from "./settings.js";
 import { show } from "./wizard.js";
 import { startOnboarding } from "./onboarding.js";
@@ -34,13 +34,7 @@ $("live-lost-retry").addEventListener("click", checkLiveAgain);
 /* ---------- quit (browser mode) ---------- */
 
 $("quit-btn").addEventListener("click", async () => {
-  const warning = state.queue.length
-    ? `Quit AAC Editor? ${state.queue.length} page${state.queue.length === 1 ? "" : "s"} `
-      + "queued but not yet applied will be lost."
-    : hasUnsavedWork()
-      ? "Quit AAC Editor? The buttons you have planned but not yet added will be lost."
-      : "Quit AAC Editor?";
-  if (!window.confirm(warning)) return;
+  if (!window.confirm(`Quit AAC Editor? ${plannedWorkWarning()}`.trim())) return;
   setBusy($("quit-btn"), true, "Closing…");
   setActivity("Closing the local editor…");
   const quit = (force) => api("/api/quit", {
@@ -204,7 +198,8 @@ $("recover-discard-btn").addEventListener("click", async () => {
   } catch {
     // Whatever is left is swept with other leftovers after a week.
   }
-  recoverable = null;
+  // There can be more than one; the next used to wait for another start.
+  await offerRecoverableCopy();
 });
 
 /* The native window refuses to close mid-edit and calls this to say why. */
