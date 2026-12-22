@@ -54,16 +54,17 @@ function clearConnectionError() {
    could use. */
 function showConnectionError(product, message = "", detail = "") {
   const box = $("connection-error");
-  if (product === "TD Snap") {
-    box.querySelector("strong").textContent =
-      "AAC Editor couldn’t reach TD Snap. Nothing was changed.";
-  } else {
-    box.querySelector("strong").textContent = `AAC Editor couldn’t reach ${product}. Nothing was changed.`;
-  }
-  $("live-status").textContent = message;
+  // A file is opened, not reached, and the connection help is about live apps.
+  const file = state.provider === "file";
+  box.querySelector("strong").textContent = file
+    ? "That file could not be opened. Nothing was changed."
+    : `AAC Editor couldn’t reach ${product}. Nothing was changed.`;
+  $("connection-retry").textContent = file ? "Choose a file" : "Try again";
+  $("connection-help-btn").hidden = file;
+  $("live-status").textContent = file ? "" : message;
   const note = $("connection-detail");
-  note.textContent = detail;
-  note.hidden = !detail;
+  note.textContent = detail || (file ? message : "");
+  note.hidden = !note.textContent;
   box.hidden = false;
   box.focus({ preventScroll: true });
 }
@@ -94,6 +95,11 @@ function renderGrid3Limits(guidance) {
     },
   );
   box.hidden = state.provider !== "grid3" || state.connected;
+}
+
+/* The answer to a connection belongs to the app that was asked. */
+function lockProviders(locked) {
+  document.querySelectorAll(".provider-card").forEach((card) => { card.disabled = locked; });
 }
 
 function selectProvider(provider) {
@@ -419,6 +425,7 @@ $("file-input").addEventListener("change", async () => {
   const button = $("live-connect-btn");
   clearConnectionError();
   setBusy(button, true, "Opening…");
+  lockProviders(true);
   setActivity("Opening a temporary copy of the exported page set…");
   try {
     await useFileSession(await uploadPageset(file));
@@ -427,6 +434,7 @@ $("file-input").addEventListener("change", async () => {
   } finally {
     input.value = "";
     setActivity();
+    lockProviders(false);
     setBusy(button, false);
   }
 });
@@ -445,6 +453,7 @@ $("live-connect-btn").addEventListener("click", async () => {
   status.textContent = "";
   setActivity(`Checking for ${product}…`);
   setBusy(button, true, "Connecting…");
+  lockProviders(true);
   try {
     if (state.provider !== "file") {
       // Connecting is the person's "I have checked the page" after an edit
@@ -599,6 +608,7 @@ $("live-connect-btn").addEventListener("click", async () => {
     showConnectionError(product, error.message, grid3Detail());
   } finally {
     setActivity();
+    lockProviders(false);
     setBusy(button, false);
   }
 });

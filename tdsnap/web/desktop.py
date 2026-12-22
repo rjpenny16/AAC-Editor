@@ -36,7 +36,9 @@ WINDOW_TITLE = "AAC Editor"
 # What a damaged or hostile file raises while being read (doc 02, minor).
 _DAMAGED = (sqlite3.Error, zipfile.BadZipFile, zlib.error, ValueError, KeyError)
 
-FILE_TYPES = ("TD Snap page sets (*.sps;*.spb)", "All files (*.*)")
+FILE_TYPES = (
+    "Page sets and grid sets (*.sps;*.spb;*.gridset)", "All files (*.*)",
+)
 
 
 class NativeApi:

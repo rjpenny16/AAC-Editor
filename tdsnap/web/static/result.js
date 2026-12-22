@@ -289,6 +289,13 @@ function renderBatchResult(data) {
   }
 }
 
+/* On the result screen this also takes the place of the note under the buttons. */
+function showSaveResult(message) {
+  $("save-result").textContent = message;
+  $("save-result").hidden = false;
+  $("live-result-note").textContent = message;
+}
+
 $("file-save-btn").addEventListener("click", async (event) => {
   // The browser download starts from the link itself; the server notes it once
   // the whole file has gone.
@@ -299,6 +306,7 @@ $("file-save-btn").addEventListener("click", async (event) => {
   event.preventDefault();
   const button = $("file-save-btn");
   setBusy(button, true, "Saving…");
+  $("save-result").hidden = true;
   setActivity("Saving the edited copy…");
   try {
     const result = await window.pywebview.api.save_pageset(state.sessionId);
@@ -306,11 +314,11 @@ $("file-save-btn").addEventListener("click", async (event) => {
     if (!result.cancelled) {
       state.fileUnsaved = false;
       syncFileSave();
-      $("live-result-note").textContent =
-        `The edited copy was saved to ${result.path}. Review it before importing it into TD Snap.`;
+      showSaveResult(`The edited copy was saved to ${result.path}. Review it before importing it `
+        + `into ${state.fileFormat === "gridset" ? "Grid 3" : "TD Snap"}.`);
     }
   } catch (error) {
-    $("live-result-note").textContent = `The edited copy could not be saved. ${error.message}`;
+    showSaveResult(`The edited copy could not be saved. ${error.message}`);
   } finally {
     setActivity();
     setBusy(button, false);

@@ -410,7 +410,7 @@ $("review-back-btn").addEventListener("click", () => {
    or start over with TD Snap mid-edit (H-14). */
 function setApplyInFlight(running) {
   state.applyInFlight = running;
-  ["review-back-btn", "file-badge", "reset-btn"].forEach((id) => {
+  ["review-back-btn", "file-badge", "reset-btn", "queue-add-btn"].forEach((id) => {
     const control = $(id);
     if (control) control.disabled = running;
   });

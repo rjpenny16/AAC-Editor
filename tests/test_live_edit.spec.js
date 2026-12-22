@@ -6317,3 +6317,134 @@ test.describe('starting up', () => {
     await expect(page.locator('#step-welcome')).toBeHidden();
   });
 });
+
+test.describe('small things that left people stuck', () => {
+  const nativeFile = async (page, api) => {
+    await page.addInitScript((methods) => {
+      window.pywebview = { api: Object.fromEntries(Object.entries(methods)
+        .map(([name, value]) => [name, async () => value])) };
+    }, api);
+    await page.route('**/api/config', (route) => fulfillJson(route, {
+      ok: true, token: 'test-token', native: true, elevated: false }));
+    await page.route('**/api/pageset/s1/page/*/layout', (route) => fulfillJson(route, {
+      ok: true, page: 'Home', grid: { cols: 3, rows: 2 }, buttons: [],
+      free_slots: [0, 1, 2, 3, 4, 5], content_readable: false, fingerprint: 'v1' }));
+    await page.route('**/api/pageset/s1/pages', (route) => fulfillJson(route, {
+      ok: true, pages: [{ id: 1, title: 'Home' }] }));
+    await page.route('**/api/pageset/s1/page/*/buttons', (route) => fulfillJson(route, {
+      ok: true, buttons: 1, edits: 1, checks: { sqlite_integrity: 'pass' } }));
+  };
+  const OPENED = { ok: true, session_id: 's1', filename: 'home.sps', schema_version: '4.13',
+    grid: { cols: 3, rows: 2 }, pages: [{ id: 1, title: 'Home' }], baseline_problems: [] };
+
+  async function editThenLeaveTheResult(page) {
+    await openEditor(page);
+    await page.locator('#provider-file').click();
+    await page.locator('#live-connect-btn').click();
+    await page.locator('#wizard-destination .wizard-next').click();
+    await page.locator('#word-input').fill('melon');
+    await page.locator('#word-input').press('Enter');
+    await page.locator('#build-btn').click();
+    await page.locator('#confirm-update-btn').click();
+    await expect(page.locator('#success-state')).toBeVisible();
+    await page.locator('#another-btn').click();
+    await expect(page.locator('#wizard-items')).toBeVisible();
+  }
+
+  test('saving from the header says where the file went, on any screen', async ({ page }) => {
+    await nativeFile(page, { open_pageset: OPENED,
+      save_pageset: { ok: true, path: 'C:\\Users\\Test\\home.edited.sps' } });
+    await editThenLeaveTheResult(page);
+    await page.locator('#header-save-btn').click();
+    await expect(page.locator('#save-result')).toBeVisible();
+    await expect(page.locator('#save-result')).toContainText('home.edited.sps');
+  });
+
+  test('a save that fails is just as visible', async ({ page }) => {
+    await nativeFile(page, { open_pageset: OPENED,
+      save_pageset: { ok: false, error: 'The folder is read-only.' } });
+    await editThenLeaveTheResult(page);
+    await page.locator('#header-save-btn').click();
+    await expect(page.locator('#save-result')).toBeVisible();
+    await expect(page.locator('#save-result')).toContainText('could not be saved. The folder is read-only.');
+  });
+
+  test('a file that is not a page set is called that, not a connection problem', async ({ page }) => {
+    await page.route('**/api/pageset', (route) => fulfillJson(route, {
+      ok: false, error: '“notes.txt” is not a TD Snap page set.' }, 400));
+    await openEditor(page);
+    await page.locator('#provider-file').click();
+    await expect(page.locator('#provider-file strong')).toHaveText('Exported file');
+    await page.locator('#file-input').setInputFiles({
+      name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') });
+    const box = page.locator('#connection-error');
+    await expect(box).toContainText('That file could not be opened.');
+    await expect(box).toContainText('is not a TD Snap page set');
+    await expect(box).not.toContainText('reach');
+    await expect(page.locator('#connection-help-btn')).toBeHidden();
+    await expect(page.locator('#connection-retry')).toHaveText('Choose a file');
+  });
+
+  test('an arrow-key move that cannot happen says why', async ({ page }) => {
+    await mockTD(page, { layout: defaultLayout('Eating', {
+      buttons: [{ slot: 1, label: 'pear', message: null, function: null, symbol: true,
+        editable: false, locked_reason: 'It opens another page.' }],
+      free_slots: [0, 2, 3, 4, 5], content_readable: true }) });
+    await existingItems(page);
+    await page.locator('#word-input').fill('melon');
+    await page.locator('#word-input').press('Enter');
+    const melon = page.locator('#preview .cell').filter({ hasText: 'melon' });
+    await melon.focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(page.locator('#chip-note')).toContainText('“pear” is in that space');
+    await expect(melon).toBeFocused();
+    await page.keyboard.press('ArrowUp');
+    await expect(page.locator('#chip-note')).toContainText('edge of the page');
+    await page.keyboard.press('ArrowDown');
+    await expect(page.locator('#chip-note')).toBeEmpty();
+  });
+
+  test('another app cannot be picked while one is being connected', async ({ page }) => {
+    let answer;
+    const held = new Promise((resolve) => { answer = resolve; });
+    await mockTD(page);
+    await page.route('**/api/tdsnap/status', async (route) => {
+      await held;
+      await fulfillJson(route, defaultStatus());
+    });
+    await openEditor(page);
+    await page.locator('#live-connect-btn').click();
+    await expect(page.locator('#provider-grid3')).toBeDisabled();
+    answer();
+    await expect(page.locator('#wizard-items')).toBeVisible();
+  });
+
+  test('a page being applied cannot also be queued', async ({ page }) => {
+    let answer;
+    const held = new Promise((resolve) => { answer = resolve; });
+    await mockTD(page);
+    await page.route('**/api/tdsnap/buttons', async (route) => {
+      await held;
+      await fulfillJson(route, { ok: false, error: 'TD Snap changed.', outcome: 'refused' }, 400);
+    });
+    await existingItems(page);
+    await page.locator('#word-input').fill('melon');
+    await page.locator('#word-input').press('Enter');
+    await page.locator('#build-btn').click();
+    await page.locator('#confirm-update-btn').click();
+    await expect(page.locator('#queue-add-btn')).toBeDisabled();
+    answer();
+    await expect(page.locator('#review-error')).toBeVisible();
+    await expect(page.locator('#queue-add-btn')).toBeEnabled();
+  });
+
+  test('what Undo and Open Board files do is said accurately', async ({ page }) => {
+    await mockSettings(page, { firstRun: true });
+    await mockTD(page);
+    await page.goto(BASE_URL);
+    await expect(page.locator('#step-welcome')).toContainText('You can undo your last change to a live page.');
+    await page.locator('#welcome-skip-btn').click();
+    await page.locator('#live-connect-btn').click();
+    await expect(page.locator('#boards-hint')).toContainText('.obf');
+  });
+});

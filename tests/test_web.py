@@ -64,7 +64,7 @@ def test_index_explains_both_local_ai_setup_options(client):
     # somebody's page before they have looked at it.
     assert "Nothing reaches your page until you do" in page
     assert "Drop your" not in page
-    assert "TD Snap exported file" in page
+    assert "Exported file" in page
     assert "Work on an exported .sps or .spb copy, or a Grid 3 .gridset" in page
     assert "sends only this page title to Wikipedia" in page
     assert "Welcome to AAC Editor" in page
@@ -1884,3 +1884,11 @@ def test_the_administrator_restart_closes_without_asking(monkeypatch):
     api._allow_close = desktop._guard_closing(window)
     assert api.restart_elevated_for_grid3()["ok"]
     assert window.closed.is_set() and window.scripts == []
+
+
+def test_the_file_picker_offers_every_kind_of_file_the_app_opens():
+    from tdsnap.web import desktop
+
+    offered = desktop.FILE_TYPES[0]
+    for pattern in ("*.sps", "*.spb", "*.gridset"):
+        assert pattern in offered

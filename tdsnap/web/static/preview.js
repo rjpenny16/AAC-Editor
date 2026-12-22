@@ -138,11 +138,7 @@ function renderGrid3Preview(preview) {
         beginDrag(event, { kind: "word", index: wordIndex }));
       cell.addEventListener("dragend", () => { dragging = null; });
       cell.addEventListener("keydown", (event) => {
-        const target = stepTarget(model.slot, event.key);
-        if (target === null) return;
-        event.preventDefault();
-        movePreviewItem(wordIndex, target);
-        preview.querySelector(`[data-slot="${target}"]`)?.focus();
+        moveByKey(event, model.slot, (target) => movePreviewItem(wordIndex, target));
       });
     } else {
       cell.setAttribute(
@@ -182,7 +178,7 @@ function stepTarget(slot, key) {
     ArrowUp: -state.grid.cols,
     ArrowDown: state.grid.cols,
   }[key];
-  if (step === undefined) return null;
+  if (step === undefined) return undefined; // not an arrow key
   const target = slot + step;
   if (target < 0 || target >= state.grid.cols * state.grid.rows) return null;
   if (
@@ -192,6 +188,39 @@ function stepTarget(slot, key) {
     return null;
   }
   return target;
+}
+
+/* Why an arrow key did nothing. Moving by keyboard gives no drop target to look
+   at, so a refusal in silence reads as a broken key. */
+let stopNote = "";
+
+function noteStop(target) {
+  const occupant = target === null ? null
+    : existingAt(target) || state.words.find((word) => word.slot === target);
+  stopNote = target === null
+    ? "That is the edge of the page."
+    : occupant
+      ? `“${occupant.label || "Another button"}” is in that space, so this can’t move there.`
+      : "AAC Editor can’t put a button in that space.";
+  $("chip-note").textContent = stopNote;
+}
+
+function clearStop() {
+  if (stopNote && $("chip-note").textContent === stopNote) $("chip-note").textContent = "";
+  stopNote = "";
+}
+
+/* One arrow key press on the button in *slot*; *move* does it, or returns false. */
+function moveByKey(event, slot, move) {
+  const target = stepTarget(slot, event.key);
+  if (target === undefined) return;
+  event.preventDefault();
+  if (target === null || !move(target)) {
+    noteStop(target);
+    return;
+  }
+  clearStop();
+  $("preview").querySelector(`[data-slot="${target}"]`)?.focus();
 }
 
 /* Which existing button a cell shows once the pending edit lands. A button on
@@ -341,12 +370,7 @@ function renderExistingCell(cell, existing, slot) {
       return;
     }
     if (removed) return;
-    const target = stepTarget(slot, event.key);
-    if (target === null) return;
-    event.preventDefault();
-    if (moveExistingButton(existing.slot, target)) {
-      $("preview").querySelector(`[data-slot="${target}"]`)?.focus();
-    }
+    moveByKey(event, slot, (target) => moveExistingButton(existing.slot, target));
   });
 }
 
@@ -435,12 +459,7 @@ function renderPreview() {
         cell.classList.add("dragging");
       });
       cell.addEventListener("keydown", (event) => {
-        const target = stepTarget(slot, event.key);
-        if (target === null) return;
-        event.preventDefault();
-        movePreviewItem(index, target);
-        const moved = preview.querySelector(`[data-slot="${target}"]`);
-        if (moved) moved.focus();
+        moveByKey(event, slot, (target) => movePreviewItem(index, target));
       });
     }
     if (state.pageStyle === "topic" && !existing && index < 0) {
@@ -518,7 +537,7 @@ function renderPlacementOrder() {
 
 function movePreviewItem(index, targetSlot) {
   const item = state.words[index];
-  if (!item || item.slot === targetSlot) return;
+  if (!item || item.slot === targetSlot) return false;
   const swappable = state.words.some(
     (candidate, candidateIndex) => candidateIndex !== index && candidate.slot === targetSlot,
   );
@@ -527,7 +546,7 @@ function movePreviewItem(index, targetSlot) {
   const usable = state.provider === "grid3" && state.grid3Cells.length
     ? placementSlots()
     : openSlots();
-  if (!swappable && !usable.includes(targetSlot)) return;
+  if (!swappable && !usable.includes(targetSlot)) return false;
   const previousSlot = item.slot;
   const occupant = state.words.find((candidate, candidateIndex) =>
     candidateIndex !== index && candidate.slot === targetSlot
@@ -541,6 +560,7 @@ function movePreviewItem(index, targetSlot) {
   state.placementAdjusted = true;
   state.pendingEdit = null;
   renderWords();
+  return true;
 }
 
 $("choose-page-btn").addEventListener("click", () => {

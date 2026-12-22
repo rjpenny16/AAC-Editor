@@ -57,6 +57,9 @@
   </div>
 </div>
 
+<!-- Saving is offered on every screen, so its result is shown on every screen. -->
+<div id="save-result" class="alert app-error" role="status" tabindex="-1" hidden></div>
+
 <div id="draft-banner" class="alert app-error" role="status" tabindex="-1" hidden>
   <strong id="draft-banner-text"></strong>
   <p class="field-hint">This was saved on this computer only, and nothing has been sent anywhere. Once you answer, AAC Editor stops keeping it unless you turn on &ldquo;Keep an unfinished page&rdquo; under What AAC Editor saves.</p>
@@ -117,7 +120,7 @@
     <ol class="welcome-steps" aria-label="How it works">
       <li><strong>Connect</strong><span>Pick your AAC app and open the page you want to change.</span></li>
       <li><strong>Build</strong><span>Type words. They appear on the page, where you can arrange them.</span></li>
-      <li><strong>Check</strong><span>See exactly what will change, then apply it. Undo is one click.</span></li>
+      <li><strong>Check</strong><span>See exactly what will change, then apply it. You can undo your last change to a live page.</span></li>
     </ol>
     <div class="field">
       <span id="welcome-question" class="label-text">How familiar are you with editing AAC pages?</span>
@@ -161,7 +164,7 @@
         <small id="provider-grid3-state"></small>
       </button>
       <button type="button" id="provider-file" class="choice-card provider-card" role="radio" aria-checked="false">
-        <strong>TD Snap exported file</strong>
+        <strong>Exported file</strong>
         <span>Work on an exported .sps or .spb copy, or a Grid 3 .gridset. No TD Snap needed while you edit.</span>
         <small id="provider-file-state"></small>
       </button>
@@ -388,8 +391,9 @@
               <div class="tools-row">
                 <button type="button" id="import-list-btn" class="btn btn-ghost btn-compact">Import a word list</button>
                 <button type="button" id="templates-btn" class="btn btn-ghost btn-compact">Templates</button>
-                <button type="button" id="boards-btn" class="btn btn-ghost btn-compact">Open Board files</button>
+                <button type="button" id="boards-btn" class="btn btn-ghost btn-compact" aria-describedby="boards-hint">Open Board files</button>
               </div>
+              <p id="boards-hint" class="field-hint">Open Board files (.obf or .obz) are pages shared between AAC apps.</p>
             </div>
 
             <details id="ai-panel" class="ai-panel" data-ai-state="checking">
