@@ -2666,8 +2666,15 @@ def ai_words():
              )["summary"]}
         ), 400
 
+    if engine == engines.LOCAL:
+        model_key, memory_note = localai.runnable_key(model_key)
+        note = " ".join(filter(None, [note, memory_note]))
+
     def generate(extra=None):
-        call = {**args, **(extra or {})}
+        # Only the time this request has left: the browser stops waiting at a
+        # fixed moment, however long the reference lookup took.
+        left = AI_REQUEST_DEADLINE_SECONDS - (time.monotonic() - request_started)
+        call = {**args, **(extra or {}), "timeout": max(5.0, left)}
         if engine == engines.OLLAMA:
             return ollama.generate_words(host=host, model=model, **call)
         return localai.generate_words(model_key=model_key, **call)

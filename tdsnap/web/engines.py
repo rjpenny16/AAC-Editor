@@ -50,7 +50,8 @@ def _ollama_ready(state: dict) -> bool:
 
 
 def _local_ready(state: dict) -> bool:
-    return bool(state.get("engine_available") and state.get("downloaded"))
+    return bool(state.get("engine_available") and state.get("downloaded")
+                and not state.get("engine_problem"))
 
 
 def _downloading(local_state: dict) -> bool:
@@ -125,6 +126,24 @@ def readiness(
     ollama_model: str = "",
     launch_mode: str = INSTALLED,
 ) -> dict:
+    """The panel's one state (see ``_readiness``), and whether to ask again.
+
+    ``checking`` is True while something is still being found out in the
+    background. The browser asks again until it is not: it used to ask once,
+    so "Checking the suggestion model…" stayed until the app was reloaded.
+    """
+    decided = _readiness(ollama_state, local_state, preferred, ollama_model, launch_mode)
+    decided["checking"] = bool(local_state.get("verifying") or local_state.get("probing"))
+    return decided
+
+
+def _readiness(
+    ollama_state: dict,
+    local_state: dict,
+    preferred: Optional[str],
+    ollama_model: str,
+    launch_mode: str,
+) -> dict:
     """Everything the panel needs to render one state, in one read.
 
     ``state`` is what to show, ``summary`` is what to say, and ``action`` is
@@ -140,6 +159,7 @@ def readiness(
     size = str(model.get("size") or "about 1 GB")
     can_download = bool(
         local_state.get("engine_available") and not local_state.get("downloaded")
+        and not local_state.get("engine_problem")
     )
     if engine:
         return {
@@ -152,6 +172,18 @@ def readiness(
             "action": "",
             "note": note,
             "can_download": can_download,
+        }
+    if local_state.get("engine_problem") and not chose_ollama:
+        return {
+            "ready": False,
+            "engine": None,
+            "launch_mode": launch_mode,
+            "state": UNAVAILABLE,
+            "summary": local_state["engine_problem"],
+            "detail": "You can still use any assistant yourself: copy the request below.",
+            "action": "",
+            "note": "",
+            "can_download": False,
         }
     if local_state.get("verifying"):
         # REL-008: a model installed before checks were recorded is being

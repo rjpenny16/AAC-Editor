@@ -500,6 +500,23 @@ def _json_candidates(text: str):
             yield text[start:end + 1]
 
 
+def _complete_items(text: str) -> Optional[list]:
+    """The finished items of an answer that was cut off part-way through."""
+    start = re.search(r'"items"\s*:\s*\[', text)
+    if not start:
+        return None
+    decoder = json.JSONDecoder()
+    items, position = [], start.end()
+    while True:
+        while position < len(text) and text[position] in " \t\r\n,":
+            position += 1
+        try:
+            item, position = decoder.raw_decode(text, position)
+        except (ValueError, RecursionError):
+            return items
+        items.append(item)
+
+
 def parse_items(
     content: str,
     count: int,
@@ -529,6 +546,8 @@ def parse_items(
         if isinstance(found, list):
             items = found
             break
+    if items is None:
+        items = _complete_items(text)
     if items is None:
         return None
     return clean_items(items, count, kind, category, exclude)

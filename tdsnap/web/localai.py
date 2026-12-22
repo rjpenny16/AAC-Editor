@@ -42,7 +42,7 @@ from collections.abc import Sequence
 from typing import NamedTuple, Optional
 
 from ..atomic import replace_durably
-from . import prompts
+from . import engine_process, prompts
 from .settings import ensure_private_dir
 
 GIB = 1024**3
@@ -194,9 +194,12 @@ _download = {
     "model": DEFAULT_KEY,
 }
 _download_lock = threading.Lock()
-_llm = None
-_llm_path = None
-_llm_lock = threading.Lock()
+_ENGINE = engine_process.Engine()
+# Why the engine cannot run on this computer, once that is known. Kept until
+# the app is restarted: the processor will not change before then.
+_engine_problem: Optional[str] = None
+_probe_state = {"started": False, "running": False}
+_probe_lock = threading.Lock()
 _validations: dict = {}
 _validation_lock = threading.Lock()
 
@@ -316,19 +319,31 @@ def available_memory_bytes() -> int:
 LOAD_HEADROOM = 1.3
 
 
+def _available_for_a_model() -> int:
+    """Free memory, counting what a loaded model gives back when replaced."""
+    free = available_memory_bytes()
+    loaded = _ENGINE.loaded_path
+    if free > 0 and loaded:
+        with contextlib.suppress(OSError):
+            free += int(os.path.getsize(loaded) * LOAD_HEADROOM)
+    return free
+
+
 def _memory_refusal(path: str, available: Optional[int] = None) -> Optional[str]:
     """Why the model should not be loaded now, judged on *available* memory.
 
     REL-022: the memory gate used total RAM, so a machine with other programs
     open could pass it and then abort inside llama.cpp, which takes the whole
     editor down with it. Unmeasurable memory does not refuse (the size gate in
-    ``supported`` still applies).
+    ``supported`` still applies), and neither does a model already loaded.
     """
+    if available is None and _ENGINE.has_loaded(path):
+        return None
     try:
         needed = int(os.path.getsize(path) * LOAD_HEADROOM)
     except OSError:
         return None
-    free = available_memory_bytes() if available is None else available
+    free = _available_for_a_model() if available is None else available
     if free <= 0 or free >= needed:
         return None
     return (
@@ -336,6 +351,28 @@ def _memory_refusal(path: str, available: Optional[int] = None) -> Optional[str]
         f"about {needed / GIB:.1f} GB free; {free / GIB:.1f} GB is free). Close other "
         "programs and try again. Editing is not affected."
     )
+
+
+def runnable_key(preferred: Optional[str] = None) -> tuple[str, str]:
+    """``(key, note)``: the model to run now, and why it is not the usual one.
+
+    With other programs open there may be too little memory for the larger
+    model but enough for a smaller one that is already downloaded. Smaller
+    suggestions beat a refusal.
+    """
+    key = active_key(preferred)
+    if _memory_refusal(model_path(key)) is None:
+        return key, ""
+    others = [other for other in downloaded_keys() if other != key]
+    others.sort(key=lambda other: choice_for(other).size or 0, reverse=True)
+    for other in others:
+        if _memory_refusal(model_path(other)) is None:
+            return other, (
+                "Memory is short right now, so these came from the smaller model "
+                f"({choice_for(other).name}). Close other programs to use "
+                f"{choice_for(key).name}."
+            )
+    return key, ""
 
 
 def supported(choice: ModelChoice, memory: Optional[int] = None) -> tuple[bool, str]:
@@ -388,6 +425,83 @@ def engine_available() -> bool:
         return importlib.util.find_spec("llama_cpp") is not None
     except (ImportError, ValueError):
         return False
+
+
+# ---------- when the engine itself is the problem ----------
+
+DEFAULT_TIMEOUT_SECONDS = 130.0
+TOOK_TOO_LONG = (
+    "Suggestions took too long on this computer. Try again, ask for fewer, or "
+    "choose a smaller model under Suggestion settings."
+)
+CANNOT_START = (
+    "The suggestion engine couldn't start on this computer. Editing is not affected."
+)
+
+
+def _unsupported_processor() -> str:
+    message = (
+        "This computer's processor can't run the suggestion engine in this copy "
+        "of AAC Editor. Editing is not affected."
+    )
+    if launch_mode() == "source":
+        message += (
+            " Close AAC Editor and start it again with launch.bat or launch.sh, "
+            "which installs the engine version that suits most computers."
+        )
+    return message
+
+
+def _plain_engine_error(exc: engine_process.EngineError) -> str:
+    """What to tell the person. A reason they cannot act on stays out of it."""
+    global _engine_problem
+    if isinstance(exc, engine_process.EngineSuperseded):
+        return "A newer request for suggestions replaced this one."
+    if isinstance(exc, engine_process.EngineTimeout):
+        return TOOK_TOO_LONG
+    if isinstance(exc, engine_process.EngineCrashed):
+        if exc.unsupported_processor:
+            _engine_problem = _unsupported_processor()
+            return _engine_problem
+        return (
+            "The suggestion engine stopped unexpectedly, and nothing on your page was "
+            "affected. Try again. If it keeps happening, close other programs or "
+            "choose a smaller model under Suggestion settings."
+        )
+    return CANNOT_START
+
+
+def _probe() -> None:
+    """Start the engine once, without a model, and remember if it cannot run.
+
+    Finding the module (``engine_available``) says it is installed, not that
+    it works here: a missing system library or an unsupported processor used
+    to show as "Ready" and then fail on the first request.
+    """
+    global _engine_problem
+    try:
+        _ENGINE.complete({"probe": True}, 60, yielding=True)
+    except (engine_process.EngineCrashed, engine_process.EngineFailed) as exc:
+        plain = _plain_engine_error(exc)
+        _engine_problem = _engine_problem or (
+            CANNOT_START if isinstance(exc, engine_process.EngineFailed) else plain)
+    except engine_process.EngineError:
+        return  # busy or replaced by a real request, which will find out itself
+
+
+def _probe_in_background() -> None:
+    with _probe_lock:
+        if _probe_state["started"]:
+            return
+        _probe_state.update(started=True, running=True)
+
+    def run():
+        try:
+            _probe()
+        finally:
+            _probe_state["running"] = False
+
+    threading.Thread(target=run, name="probe-engine", daemon=True).start()
 
 
 VERIFYING = "The suggestion model is being checked."
@@ -718,9 +832,14 @@ def status(preferred: Optional[str] = None) -> dict:
             "reason": reason,
         })
     active = choice_for(selected)
+    available, downloaded = engine_available(), is_downloaded(selected)
+    if available and downloaded:
+        _probe_in_background()
     return {
-        "engine_available": engine_available(),
-        "downloaded": is_downloaded(selected),
+        "engine_available": available,
+        "engine_problem": _engine_problem,
+        "probing": _probe_state["running"],
+        "downloaded": downloaded,
         "verifying": verifying(),
         "download": download_state(),
         "selected": selected,
@@ -738,36 +857,6 @@ def status(preferred: Optional[str] = None) -> dict:
     }
 
 
-def _load_llm(key: Optional[str] = None):
-    global _llm, _llm_path
-    path = model_path(key)
-    with _llm_lock:
-        if _llm is None or _llm_path != path:
-            error = _validation_error(key, wait=True)
-            if error:
-                raise RuntimeError(error)
-            error = _memory_refusal(path)
-            if error:
-                raise RuntimeError(error)
-            from llama_cpp import Llama
-
-            _llm = Llama(
-                model_path=path,
-                # Room for the whole request plus the whole answer. 2048 was
-                # not: a grounded prompt (reference facts, the page's own
-                # labels, style samples, rejections) plus forty phrases coming
-                # back overran it, and what overran was silently cut off.
-                n_ctx=8192,
-                # Both stages need a cap: the binding otherwise processes
-                # prompts with every logical CPU, even when generation is capped.
-                n_threads=max(1, min(6, (os.cpu_count() or 4) // 2)),
-                n_threads_batch=max(1, min(6, (os.cpu_count() or 4) // 2)),
-                verbose=False,
-            )
-            _llm_path = path
-        return _llm
-
-
 def generate_words(
     category: str,
     count: int = 10,
@@ -781,8 +870,13 @@ def generate_words(
     already: Optional[Sequence[str]] = None,
     request: Optional[str] = None,
     model_key: Optional[str] = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> tuple[list, Optional[str]]:
-    """Return ``(words, error)`` from the built-in model."""
+    """Return ``(words, error)`` from the built-in model.
+
+    An answer cut off by *timeout* still counts for every complete item in
+    it: on a slow computer some words are worth more than an apology.
+    """
     if not engine_available():
         return [], "The built-in AI engine isn't available in this install."
     key = active_key(model_key)
@@ -794,28 +888,29 @@ def generate_words(
         category, count, kind, function, existing, reference,
         avoid=avoid, like=like, style=style, already=already, request=request,
     )
+    path = model_path(key)
+    refusal = _memory_refusal(path)
+    if refusal:
+        return [], refusal
     try:
-        llm = _load_llm(key)
-        with _llm_lock:
-            result = llm.create_chat_completion(
-                messages=messages,
-                response_format={
-                    "type": "json_object",
-                    "schema": prompts.response_schema(kind, function),
-                },
-                max_tokens=prompts.token_budget(count, kind),
-                temperature=0.25 if reference else 0.4,
-            )
-        content = result["choices"][0]["message"]["content"]
-    except Exception as exc:
-        return [], f"The built-in model failed: {exc}"
+        answer = _ENGINE.complete({
+            "path": path,
+            "messages": messages,
+            "schema": prompts.response_schema(kind, function),
+            "max_tokens": prompts.token_budget(count, kind),
+            "temperature": 0.25 if reference else 0.4,
+        }, timeout)
+    except engine_process.EngineError as exc:
+        return [], _plain_engine_error(exc)
     # What is already on the page, and what the user threw away, are dropped
     # here rather than in the browser: filtering after the fact is how a
     # request for ten suggestions quietly becomes four.
     words = prompts.parse_items(
-        content or "", count, kind, category,
+        answer.text, count, kind, category,
         exclude=[*(existing or []), *(avoid or []), *(already or [])],
     )
+    if not words and not answer.finished:
+        return [], TOOK_TOO_LONG
     if words is None:
         return [], "The built-in model returned something that wasn't valid JSON."
     return words, None

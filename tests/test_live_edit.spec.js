@@ -1375,6 +1375,28 @@ test('live monitoring follows an existing TD Snap page and keeps the full list',
   await expect(page.locator('#parent-select option')).toHaveCount(4);
 });
 
+test('the suggestion panel asks again while the model is being checked', async ({ page }) => {
+  // It used to ask once, so "Checking the suggestion model…" stayed on screen
+  // until the app was reloaded, although the check had finished long before.
+  let asked = 0;
+  await page.route('**/api/ai/status*', (route) => {
+    asked += 1;
+    return fulfillJson(route, readyStatus(asked < 3 ? {
+      ai: {
+        ...AI_DOWNLOADING, summary: 'Checking the suggestion model…', checking: true,
+      },
+    } : {}));
+  });
+  await mockTD(page);
+  await existingItems(page);
+  await expect(page.locator('#ai-panel')).toHaveAttribute('data-ai-state', 'ready', {
+    timeout: 12000,
+  });
+  const settled = asked;
+  await page.waitForTimeout(2500);
+  expect(asked).toBe(settled); // and stops once there is an answer
+});
+
 test('page suggestions are visible while typing', async ({ page }) => {
   await mockTD(page);
   await connect(page);

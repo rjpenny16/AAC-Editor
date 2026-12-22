@@ -91,6 +91,15 @@ function statusQuery() {
    the first thing somebody wants to know about a feature they have never used,
    and a panel that only finds out after you open it cannot tell you. */
 let recheck = false;
+let recheckTimer = null;
+const RECHECK_MS = 2000;
+
+/* Something is still being found out in the background: a model from an older
+   version being verified, or the engine being tried for the first time. */
+function askAgainWhileChecking() {
+  clearTimeout(recheckTimer);
+  if (readiness?.checking) recheckTimer = setTimeout(checkAi, RECHECK_MS);
+}
 
 async function checkAi() {
   // REL-022: a check asked for while one runs (the engine or host changed)
@@ -109,6 +118,7 @@ async function checkAi() {
     renderOllamaModels(data.ollama || {});
     renderState();
     if ((data.local?.download || {}).status === "downloading") trackDownload();
+    askAgainWhileChecking();
   } catch {
     readiness = null;
     renderState("Couldn’t check whether suggestions are ready. The app may have " +
