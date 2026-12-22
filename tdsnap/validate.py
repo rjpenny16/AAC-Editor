@@ -628,7 +628,12 @@ def check_roundtrip(
             before["SyncData"]["rows"][key][sync_columns.index("UniqueId")]
             for key in sync_ids
         }
-        if page_unique_ids != sync_unique_ids:
+        # Shipped page sets have pages with no SyncData row. There is nothing to
+        # keep in step for those, and an edit must not invent the row.
+        listed = {
+            row[sync_columns.index("UniqueId")] for row in before["SyncData"]["rows"].values()
+        }
+        if page_unique_ids & listed != sync_unique_ids:
             problems.append(
                 "The pre-existing Page and SyncData timestamp changes target "
                 "different pages."

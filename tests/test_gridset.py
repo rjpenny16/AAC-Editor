@@ -199,6 +199,45 @@ def test_change_move_and_remove(tmp_path):
     assert moved.style.key == "Vocab cell"
 
 
+@pytest.mark.parametrize("moves, expected", [
+    ([(0, 1), (1, 0)], ["more", "hello", None]),
+    ([(1, 0), (0, 1)], ["more", "hello", None]),
+    ([(0, 1), (1, 2)], [None, "hello", "more"]),
+    ([(1, 2), (0, 1)], [None, "hello", "more"]),
+])
+def test_cells_can_trade_places(tmp_path, moves, expected):
+    """The first move overwrote the cell the second was about to pick up."""
+    path = make(tmp_path)
+    dest = str(tmp_path / "out")
+    gridset.edit_grid(path, dest, home_id(), expected_fingerprint=state(path)["fingerprint"],
+                      moves=[{"slot": a, "to": b} for a, b in moves])
+    grid = read(dest)
+    assert [grid.cell_at(x, 0).label or None for x in range(3)] == expected
+    assert {cell.label: cell.message for cell in grid.cells
+            if cell.label in ("hello", "more")} == {"hello": "hello", "more": "more please"}
+    # The cell left empty looks empty: it takes the style of the blank it traded with.
+    assert all(cell.style.key == "Default" for cell in grid.cells
+               if cell.safe_blank and cell.y == 0)
+
+
+def test_a_change_rewrites_only_what_was_changed(tmp_path):
+    """Grid 3 keeps symbols and formatting inside both texts."""
+    rich = speak(1, 0, "more", "more please").replace(
+        "<s><r>more please</r></s>", '<s Image="[widgit]more.emf"><r>more</r></s><s><r> please</r></s>')
+    path = make(tmp_path, grids={"Home": grid_xml([rich])})
+    fingerprint = state(path)["fingerprint"]
+    dest = str(tmp_path / "out")
+    gridset.edit_grid(path, dest, home_id(), changes=[{"slot": 1, "label": "again"}],
+                      expected_fingerprint=fingerprint)
+    text = entries(dest)["Grids/Home/grid.xml"].decode()
+    assert '[widgit]more.emf' in text and ">again<" in text
+    # A cell that speaks its own label follows the new one.
+    path = make(tmp_path, name="other")
+    gridset.edit_grid(path, dest, home_id(), changes=[{"slot": 0, "label": "hey"}],
+                      expected_fingerprint=state(path)["fingerprint"])
+    assert read(dest).cell_at(0, 0).message == "hey"
+
+
 def test_freed_cells_can_be_reused_in_the_same_edit(tmp_path):
     path = make(tmp_path)
     dest = str(tmp_path / "out")

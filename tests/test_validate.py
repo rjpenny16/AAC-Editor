@@ -302,3 +302,27 @@ def test_a_missing_button_or_page_is_reported_rather_than_crashing(seeded_pagese
     assert validate.validate_added_buttons(ps.conn, {**report, "layout_id": 999}) == [
         "The layout the new buttons were placed in is missing."
     ]
+
+
+def test_a_page_td_snap_never_listed_for_sync_can_still_be_edited(seeded_pageset):
+    """Shipped page sets have pages with no SyncData row. Every edit to one of
+    them ended in "Validation failed", because the check expected the row."""
+    ps = seeded_pageset
+    home = ps.find_page_id_by_name("Home Page")
+    ps.conn.execute(
+        "DELETE FROM SyncData WHERE UniqueId = (SELECT UniqueId FROM Page WHERE Id = ?)",
+        (home,))
+    ps.conn.commit()
+    before = validate.table_snapshot(ps.conn)
+    builder.add_buttons_to_page(ps, home, ["juice"])
+    after = validate.table_snapshot(ps.conn)
+    assert validate.check_roundtrip(before, after) == []
+
+
+def test_a_page_whose_sync_row_was_left_behind_is_still_refused(seeded_pageset):
+    ps = seeded_pageset
+    home = ps.find_page_id_by_name("Home Page")
+    before = validate.table_snapshot(ps.conn)
+    ps.conn.execute("UPDATE Page SET Timestamp = Timestamp + 1 WHERE Id = ?", (home,))
+    after = validate.table_snapshot(ps.conn)
+    assert any("SyncData" in problem for problem in validate.check_roundtrip(before, after))
