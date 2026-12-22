@@ -284,7 +284,7 @@ validated against a genuine TD Snap 4.13 export; see
 
 ## Grid 3 grid-set files
 
-Choose **TD Snap exported file** on the first screen and pick a `.gridset`
+Choose **Exported file** on the first screen and pick a `.gridset`
 instead of an `.sps`. Grid 3 does not need to be running or even installed,
 and nothing needs administrator approval. Find the file under Grid 3's
 **Grid Sets** folder, or export a copy from Grid 3.

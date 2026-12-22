@@ -58,7 +58,7 @@ def normalize_host(host: str) -> str:
     return urlunsplit((parts.scheme.lower(), netloc, "", "", ""))
 
 
-def _request_bytes(request: Request, timeout: int) -> tuple[int, bytes]:
+def _request_bytes(request: Request, timeout: float) -> tuple[int, bytes]:
     """Open a bounded HTTP response and return its status and body.
 
     Goes through ``localhttp`` so the request can never use a proxy, reach a
@@ -136,6 +136,7 @@ def generate_words(
     style: Optional[Sequence[str]] = None,
     already: Optional[Sequence[str]] = None,
     request: Optional[str] = None,
+    timeout: float = 120,
 ) -> tuple[list, Optional[str]]:
     """Return ``(words, error)``; on any failure words is [] and error explains."""
     try:
@@ -164,7 +165,7 @@ def generate_words(
             headers={"Content-Type": "application/json", "Accept": "application/json"},
             method="POST",
         )
-        status_code, raw = _request_bytes(request, 120)
+        status_code, raw = _request_bytes(request, timeout)
     except (URLError, OSError, TimeoutError, ValueError) as exc:
         return [], f"Could not reach Ollama at {host}: {exc.__class__.__name__}"
 

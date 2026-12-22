@@ -7,15 +7,13 @@ the endpoint tests monkeypatch the backends.
 import hashlib
 import json
 import os
-import sys
 import threading
 import time
-from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from tdsnap.web import grounding, localai, ollama, prompts
+from tdsnap.web import engine_process, engines, grounding, localai, ollama, prompts, server
 
 
 def test_build_prompt_variants():
@@ -98,25 +96,6 @@ def test_single_phrase_function_schema_does_not_modify_balanced_schema():
     assert (prompts.PHRASES_SCHEMA["properties"]["items"]["items"]["properties"]["function"]
             ["enum"]) == list(prompts.PHRASE_FUNCTIONS)
     assert prompts.response_schema("words", "question") is prompts.WORDS_SCHEMA
-
-
-@pytest.mark.parametrize("cores, threads", [(1, 1), (4, 2), (12, 6), (128, 6), (None, 2)])
-def test_built_in_caps_prompt_processing_and_generation(monkeypatch, cores, threads):
-    options = []
-    fake = object()
-    def loader(**kwargs):
-        options.append(kwargs)
-        return fake
-    monkeypatch.setitem(sys.modules, "llama_cpp", SimpleNamespace(Llama=loader))
-    monkeypatch.setattr(localai, "_llm", None)
-    monkeypatch.setattr(localai, "_llm_path", None)
-    monkeypatch.setattr(localai, "_validation_error", lambda key, **_kw: None)
-    monkeypatch.setattr(localai.os, "cpu_count", lambda: cores)
-    assert localai._load_llm("qwen3") is fake
-    assert localai._load_llm("qwen3") is fake
-    assert len(options) == 1
-    assert options[0]["n_threads"] == options[0]["n_threads_batch"] == threads
-    assert options[0]["n_ctx"] == 8192
 
 
 def _choice(path, key="small", **overrides):
@@ -1458,3 +1437,145 @@ def test_a_retry_is_skipped_when_it_would_pass_the_request_deadline(ai_client, m
                        headers=headers).get_json()
     assert data["retried"] is False  # 40 + 40 would pass 70
     assert calls == [1]
+
+
+# ---------- the engine in its own process (D2, D3) ----------
+
+
+class _ScriptedEngine:
+    """Stands in for engine_process.Engine with one prepared outcome."""
+
+    def __init__(self, outcome, loaded=None):
+        self.outcome, self.loaded, self.calls = outcome, loaded, []
+
+    def has_loaded(self, path):
+        return path == self.loaded
+
+    @property
+    def loaded_path(self):
+        return self.loaded
+
+    def complete(self, request, seconds, **_options):
+        self.calls.append((request, seconds))
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+@pytest.fixture()
+def ready_engine(isolated_model, monkeypatch):
+    localai.start_download()
+    assert _settle()["status"] == "ready"
+    monkeypatch.setattr(localai, "engine_available", lambda: True)
+    monkeypatch.setattr(localai, "_engine_problem", None)
+
+    def install(outcome, **options):
+        engine = _ScriptedEngine(outcome, **options)
+        monkeypatch.setattr(localai, "_ENGINE", engine)
+        return engine
+
+    return install
+
+
+def test_generation_is_asked_of_the_engine_process_with_its_time_limit(ready_engine):
+    engine = ready_engine(engine_process.Answer('{"items": ["Chips", "Apple"]}', True))
+    assert localai.generate_words("Snacks", 5, timeout=42) == (["Chips", "Apple"], None)
+    (request, seconds), = engine.calls
+    assert seconds == 42 and request["path"] == localai.model_path()
+
+
+def test_an_answer_cut_off_by_time_keeps_its_complete_items(ready_engine):
+    ready_engine(engine_process.Answer('{"items": ["Chips", "Apple", "Gra', False))
+    assert localai.generate_words("Snacks", 5) == (["Chips", "Apple"], None)
+
+
+def test_a_cut_off_phrase_answer_keeps_its_complete_phrases():
+    text = ('{"items": [{"label": "I love chips", "function": "positive"}, '
+            '{"label": "Can I ha')
+    assert prompts.parse_items(text, 5, "phrases") == [
+        {"label": "I love chips", "function": "positive"}]
+
+
+@pytest.mark.parametrize("outcome, expected", [
+    (engine_process.EngineTimeout("x"), "took too long"),
+    (engine_process.Answer("", False), "took too long"),
+    (engine_process.EngineSuperseded("x"), "newer request"),
+    (engine_process.EngineCrashed(3), "stopped unexpectedly"),
+    (engine_process.EngineFailed("OSError: C:\\Users\\someone\\model"), "couldn't start"),
+])
+def test_every_engine_failure_is_a_plain_sentence(ready_engine, outcome, expected):
+    ready_engine(outcome)
+    words, error = localai.generate_words("Snacks")
+    assert words == [] and expected in error
+    assert "someone" not in error and "exit code" not in error
+
+
+def test_an_unsupported_processor_is_named_and_remembered(ready_engine):
+    ready_engine(engine_process.EngineCrashed(0xC000001D))
+    _, error = localai.generate_words("Snacks")
+    assert "processor" in error
+    status = localai.status()
+    assert "processor" in status["engine_problem"]
+    decided = engines.readiness({"reachable": False}, status, launch_mode="installed")
+    assert decided["ready"] is False and decided["state"] == engines.UNAVAILABLE
+    assert "processor" in decided["summary"]
+    assert decided["can_download"] is False  # nothing to gain from a big download
+
+
+@pytest.mark.parametrize("outcome, problem", [
+    (engine_process.Answer("", True), None),
+    (engine_process.EngineCrashed(-4), "processor"),
+    (engine_process.EngineFailed("ImportError: DLL load failed"), "couldn't start"),
+    (engine_process.EngineSuperseded("x"), None),
+])
+def test_the_start_up_check_reports_an_engine_that_cannot_run(ready_engine, outcome, problem):
+    ready_engine(outcome)
+    localai._probe()
+    if problem:
+        assert problem in localai.status()["engine_problem"]
+    else:
+        assert localai.status()["engine_problem"] is None
+
+
+def test_the_smaller_model_steps_in_when_memory_is_short(monkeypatch, tmp_path):
+    source = tmp_path / "model"
+    source.write_bytes(b"GGUF")
+    small, large = _choice(source, key="small"), _choice(source, key="large")
+    monkeypatch.setattr(localai, "REGISTRY", (small, large))
+    monkeypatch.setattr(localai, "downloaded_keys", lambda: ["small", "large"])
+    monkeypatch.setattr(localai, "_ENGINE", _ScriptedEngine(None))
+    monkeypatch.setattr(localai.os.path, "getsize",
+                        lambda path: 1000 if "large" in path else 100)
+    monkeypatch.setattr(localai, "available_memory_bytes", lambda: 500)
+    key, note = localai.runnable_key("large")
+    assert key == "small" and "Memory is short" in note and small.name in note
+    monkeypatch.setattr(localai, "available_memory_bytes", lambda: 5000)
+    assert localai.runnable_key("large") == ("large", "")
+    # A model already loaded needs no more memory than it is using.
+    monkeypatch.setattr(localai, "available_memory_bytes", lambda: 500)
+    monkeypatch.setattr(localai, "_ENGINE",
+                        _ScriptedEngine(None, loaded=localai.model_path("large")))
+    assert localai.runnable_key("large") == ("large", "")
+
+
+def test_a_request_gives_the_engine_only_the_time_that_is_left(ai_client, monkeypatch):
+    client, headers = ai_client
+    given = []
+    monkeypatch.setattr(localai, "engine_available", lambda: True)
+    monkeypatch.setattr(localai, "is_downloaded", lambda key=None: True)
+
+    def generate(**call):
+        given.append(call["timeout"])
+        return ["Chips"] * 10, None
+
+    monkeypatch.setattr(localai, "generate_words", generate)
+    client.post("/api/ai/words", json={"category": "Snacks", "count": 1}, headers=headers)
+    assert given and 0 < given[0] <= server.AI_REQUEST_DEADLINE_SECONDS
+
+
+def test_a_check_in_progress_tells_the_browser_to_ask_again():
+    local = {"verifying": True, "engine_available": True}
+    assert engines.readiness({"reachable": False}, local)["checking"] is True
+    ready = {"engine_available": True, "downloaded": True}
+    assert engines.readiness({"reachable": False}, ready)["checking"] is False
+    assert engines.readiness({"reachable": False}, {**ready, "probing": True})["checking"] is True

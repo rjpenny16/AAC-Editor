@@ -236,8 +236,14 @@ def _grid_positions(raw: dict, buttons: dict, name: str, skipped: list):
         rows = max(rows or 0, math.ceil(len(ids) / columns) if ids else 1)
     rows = max(1, min(rows or 1, MAX_GRID_SIDE))
     columns = max(1, min(columns or 1, MAX_GRID_SIDE))
-    placed = [(r, c, b) for r, c, b in placed if r < rows and c < columns]
-    return rows, columns, placed
+    inside = []
+    for row, column, button_id in placed:
+        if row < rows and column < columns:
+            inside.append((row, column, button_id))
+        else:
+            _skip(skipped, name, _text(buttons[button_id].get("label")),
+                  "sits outside the board's grid")
+    return rows, columns, inside
 
 
 def _action_of(button: dict) -> Optional[str]:
@@ -263,7 +269,11 @@ def _parse_board(raw: dict, fallback_id: str, skipped: list, counters: dict) -> 
         if not isinstance(button, dict):
             continue
         button_id = _identifier(button.get("id")) or f"#{index}"
-        buttons.setdefault(button_id, button)
+        if button_id in buttons:
+            _skip(skipped, name, _text(button.get("label")),
+                  "has the same id as another button on this board")
+            continue
+        buttons[button_id] = button
     if len(raw.get("buttons", [])) > MAX_BUTTONS_PER_BOARD:
         _skip(skipped, name, "", f"has more than {MAX_BUTTONS_PER_BOARD} buttons; "
               "the rest were not read")
@@ -310,6 +320,8 @@ def _parse_board(raw: dict, fallback_id: str, skipped: list, counters: dict) -> 
         labels.add(folded)
         if button.get("image_id") is not None or isinstance(button.get("image"), dict):
             counters["pictures"] += 1
+        counters["sounds"] += button.get("sound_id") is not None
+        counters["backgrounds"] += parse_color(button.get("background_color")) is not None
         cells.append({
             "row": row,
             "col": col,
@@ -323,7 +335,16 @@ def _parse_board(raw: dict, fallback_id: str, skipped: list, counters: dict) -> 
             "locale": locale, "rows": rows, "columns": columns, "cells": cells}
 
 
-def _resolve_links(boards: list, by_path: dict, skipped: list) -> None:
+def _counters() -> dict:
+    return {"pictures": 0, "sounds": 0, "backgrounds": 0, "spoken_links": 0}
+
+
+def _spoken_links_note(count: int, opens: str) -> str:
+    return (f"{count} button{' that opens' if count == 1 else 's that open'} {opens} also "
+            f"{'speaks' if count == 1 else 'speak'}. Only the link is brought across.")
+
+
+def _resolve_links(boards: list, by_path: dict, skipped: list, counters: dict) -> None:
     """Point every link at a board in this set by id, or drop it by name."""
     ids = {board["id"] for board in boards}
     for board in boards:
@@ -341,6 +362,7 @@ def _resolve_links(boards: list, by_path: dict, skipped: list) -> None:
             if target == board["id"]:
                 _skip(skipped, board["name"], cell["label"], "opens the board it is on")
                 continue
+            counters["spoken_links"] += cell["message"] is not None
             kept.append({**cell, "link": target, "message": None})
         board["cells"] = kept
 
@@ -383,16 +405,22 @@ def _finish(boards: list, root: str, skipped: list, counters: dict) -> dict:
             "TD Snap looks up its own symbols for buttons added while it is open; "
             "an exported file gets no symbols."
         )
+    for key, what in (("sounds", "Recorded sounds"), ("backgrounds", "Background colours")):
+        if counters[key]:
+            notes.append(f"{what} on {counters[key]} button"
+                         f"{'' if counters[key] == 1 else 's'} are not brought across.")
+    if counters["spoken_links"]:
+        notes.append(_spoken_links_note(counters["spoken_links"], "a board"))
     return {"format": FORMAT, "root": root, "boards": ordered,
             "skipped": skipped, "notes": notes}
 
 
 def _read_single(data: bytes) -> dict:
     skipped: list = []
-    counters = {"pictures": 0}
+    counters = _counters()
     raw = _raw_board(_load_json(data, "This board"), "This board")
     board = _parse_board(raw, "1", skipped, counters)
-    _resolve_links([board], {}, skipped)
+    _resolve_links([board], {}, skipped, counters)
     return _finish([board], board["id"], skipped, counters)
 
 
@@ -447,7 +475,7 @@ def _read_zip(archive: zipfile.ZipFile) -> dict:
         )
 
     skipped: list = []
-    counters = {"pictures": 0}
+    counters = _counters()
     boards, by_path = [], {}
     root = None
     for path, fallback in board_paths.items():
@@ -460,7 +488,7 @@ def _read_zip(archive: zipfile.ZipFile) -> dict:
         boards.append(board)
         if path == root_path:
             root = board["id"]
-    _resolve_links(boards, by_path, skipped)
+    _resolve_links(boards, by_path, skipped, counters)
     return _finish(boards, root or (boards[0]["id"] if boards else ""), skipped, counters)
 
 
@@ -605,7 +633,7 @@ def export_pageset(conn: sqlite3.Connection) -> dict:
     language = properties["Language"] if "Language" in keys else None
     locale = language.replace("_", "-") if isinstance(language, str) and language else None
 
-    boards, skipped = [], []
+    boards, skipped, spoken_links = [], [], 0
     for page in pages:
         title = page["Title"]
         if not page["UniqueId"]:
@@ -670,6 +698,7 @@ def export_pageset(conn: sqlite3.Connection) -> dict:
                     continue
                 link = target
             message = _text(row["Message"]) or None
+            spoken_links += bool(link and "3" in kinds and message and message != label)
             border = None
             if row["BorderColor"] is not None and row["Thickness"]:
                 border = f"#{int(row['BorderColor']) & 0xFFFFFF:06X}"
@@ -695,7 +724,10 @@ def export_pageset(conn: sqlite3.Connection) -> dict:
         board["cells"] = kept
     root = home if home in exported else boards[0]["id"]
     return {"format": FORMAT, "root": root, "boards": _order_boards(boards, root),
-            "skipped": skipped, "notes": [SYMBOLS_NOTE]}
+            "skipped": skipped, "notes": [
+                SYMBOLS_NOTE,
+                *([_spoken_links_note(spoken_links, "a page")] if spoken_links else []),
+            ]}
 
 
 def export_summary(boardset: dict) -> dict:

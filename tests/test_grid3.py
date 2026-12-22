@@ -547,19 +547,24 @@ class FakeGrid3:
 
     def label(self, label):
         self.actions.append(("label", label))
-        self.cells[self.selected] = (label, label)
+        # Grid 3's text mirrors the label only while the two are the same.
+        was = self.cells.get(self.selected)
+        spoken = was[1] if was and was[0] != was[1] else label
+        self.cells[self.selected] = (label, spoken)
         self.dirty = True
 
     def message(self, message):
         self.actions.append(("message", message))
         self.cells[self.selected] = (self.cells[self.selected][0], message)
+        return 1
 
-    def write(self, auto, editor, item):
+    def write(self, auto, editor, item, steps):
         self.actions.append(("write", item["label"]))
         target = self.grids[self.current_grid] if self.current_grid != "Home" else self.cells
         target[self.selected] = (item["label"], item["message"] or item["label"])
         self.dirty = True
-        return 2, 1
+        steps.land(2)
+        return 1
 
     def find_id(self, root, automation_id, depth=12):
         if automation_id == "FollowJump_ButtonCommandParameter" and not self.links:
@@ -643,6 +648,98 @@ def test_edit_page_moves_a_cell_by_copy_paste_delete(grid_root, monkeypatch):
     grid = grid3._fresh_grid(fake.active)
     assert grid.cell_at(0, 0).safe_blank
     assert grid.cell_at(1, 1).label == "hello" and grid.cell_at(1, 1).message == "hi there"
+
+
+@pytest.mark.parametrize("moves, expected", [
+    ([(0, 1), (1, 0)], {(0, 0): "bye", (1, 0): "hello", (2, 0): "more"}),
+    ([(0, 1), (1, 2), (2, 0)], {(0, 0): "more", (1, 0): "hello", (2, 0): "bye"}),
+    ([(0, 1), (1, 4)], {(1, 0): "hello", (1, 1): "bye", (2, 0): "more"}),
+])
+def test_edit_page_swaps_cells_without_losing_any(grid_root, monkeypatch, moves, expected):
+    """Moves ran one after another, so the first landed on top of the second."""
+    fake = FakeGrid3(monkeypatch, grid_root)
+    fake.cells.update({(1, 0): ("bye", "bye"), (2, 0): ("more", "more please")})
+    fake.save()
+    spoken = dict(fake.cells.values())
+    grid3.edit_page(moves=[{"slot": a, "to": b} for a, b in moves],
+                    fingerprint=grid3._fingerprint(fake.active))
+    assert {position: label for position, (label, _) in fake.cells.items()} == expected
+    assert dict(fake.cells.values()) == spoken
+    assert fake.rollbacks == []
+    grid3.undo_last_edit()
+    assert dict(fake.cells) == {(0, 0): ("hello", "hi there"), (1, 0): ("bye", "bye"),
+                                (2, 0): ("more", "more please")}
+
+
+def test_a_swap_on_a_full_grid_is_refused_before_anything_is_touched(grid_root, monkeypatch):
+    fake = FakeGrid3(monkeypatch, grid_root)
+    fake.cells.update({(x, y): (f"w{x}{y}", f"w{x}{y}") for x in range(3) for y in range(2)})
+    fake.save()
+    fake.actions.clear()
+    with pytest.raises(PagesetError, match="no empty cell"):
+        grid3.edit_page(moves=[{"slot": 0, "to": 1}, {"slot": 1, "to": 0}],
+                        fingerprint=grid3._fingerprint(fake.active))
+    assert fake.actions == []
+
+
+def test_a_new_word_can_take_the_place_of_a_removed_or_moved_one(grid_root, monkeypatch):
+    """The check insisted that a removed or moved cell stays empty, so every
+    replacement was undone."""
+    fake = FakeGrid3(monkeypatch, grid_root)
+    fake.cells[(1, 0)] = ("bye", "bye")
+    fake.save()
+    grid3.edit_page(items=[{"label": "one", "slot": 0}, {"label": "two", "slot": 1}],
+                    removals=[0], moves=[{"slot": 1, "to": 5}],
+                    fingerprint=grid3._fingerprint(fake.active))
+    assert fake.rollbacks == []
+    assert {position: label for position, (label, _) in fake.cells.items()} == {
+        (0, 0): "one", (1, 0): "two", (2, 1): "bye"}
+
+
+def test_a_new_label_leaves_separate_spoken_text_alone(grid_root, monkeypatch):
+    """Rewriting it loses the symbols and formatting Grid 3 keeps in it."""
+    fake = FakeGrid3(monkeypatch, grid_root)
+    grid3.edit_page(changes=[{"slot": 0, "label": "hey"}],
+                    fingerprint=grid3._fingerprint(fake.active))
+    grid3.undo_last_edit()
+    assert [action for action in fake.actions if action[0] == "message"] == []
+    assert fake.cells[(0, 0)] == ("hello", "hi there")
+
+
+def test_undoing_a_rename_restores_speech_the_new_label_happened_to_match(grid_root, monkeypatch):
+    fake = FakeGrid3(monkeypatch, grid_root)
+    grid3.edit_page(changes=[{"slot": 0, "label": "hi there"}],
+                    fingerprint=grid3._fingerprint(fake.active))
+    grid3.undo_last_edit()
+    assert fake.cells[(0, 0)] == ("hello", "hi there")
+
+
+def test_only_steps_that_changed_something_are_counted_for_undo(monkeypatch):
+    """A saved rollback presses Undo exactly as often as the edit counted. A
+    step that did nothing would undo the person's own last change instead."""
+    toggle = SimpleNamespace(ToggleState=1, Toggle=lambda: None)
+    field = _name_field()
+    controls = {
+        "CheckBoxCommandParameter": SimpleNamespace(GetTogglePattern=lambda: toggle),
+        "CommandParameterEditor": field,
+    }
+    monkeypatch.setattr(grid3, "_find_id", lambda _root, name: controls.get(name))
+    assert grid3._set_message(None, None, "hello", "hello") == 0
+    assert grid3._set_message(None, None, "hi there", "hello") == 1
+    assert field.value == "hi there"
+
+
+def test_undo_is_offered_only_where_it_can_run(grid_root, monkeypatch):
+    """It was offered on every grid, and refused on all but the edited one."""
+    fake = FakeGrid3(monkeypatch, grid_root)
+    monkeypatch.setattr(grid3, "_find_cells", lambda _window: {
+        (0, 0): grid3._LiveCell(None, SimpleNamespace(left=0, top=0, right=1, bottom=1))})
+    grid3.edit_page(items=[{"label": "new", "slot": 1}],
+                    fingerprint=grid3._fingerprint(fake.active))
+    assert grid3.inspect_page()["undo"]["page"] == "Home"
+    fake.cells[(2, 0)] = ("typed in Grid 3", "typed in Grid 3")
+    fake.save()
+    assert grid3.inspect_page()["undo"] is None
 
 
 def test_edit_page_rolls_back_a_save_that_does_not_match_the_review(grid_root, monkeypatch):
@@ -934,6 +1031,87 @@ def test_a_failed_edit_rolls_back_once_and_always_leaves_edit_mode(monkeypatch):
     again = grid3._failed_grid3_edit(
         object(), PagesetError("x", outcome="partial"), fake.restored, 3, True)
     assert "undo" not in fake.events and again.outcome == "partial"
+
+
+_REAL_WRITE_CELL = grid3._write_cell
+_REAL_RESTORE_UNSAVED = grid3._restore_unsaved
+
+
+def _half_written(monkeypatch, grid_root):
+    """Grid 3 with the real cell writing and the real unsaved restore."""
+    fake = FakeGrid3(monkeypatch, grid_root)
+    before = dict(fake.cells)
+
+    def create(_auto, _editor, _kind):
+        fake.cells[fake.selected] = ("", "")
+        fake.dirty, fake.dialog = True, None
+
+    def undo(_auto):
+        fake.rollbacks.append("undo")
+        fake.cells = dict(before)
+        fake.dirty = False
+
+    monkeypatch.setattr(grid3, "_write_cell", _REAL_WRITE_CELL)
+    monkeypatch.setattr(grid3, "_restore_unsaved", _REAL_RESTORE_UNSAVED)
+    monkeypatch.setattr(grid3, "_create_cell", create)
+    monkeypatch.setattr(grid3, "_undo_once", undo)
+    return fake, before
+
+
+def _fails(message, before=lambda: None):
+    def fail(*_args):
+        before()
+        raise PagesetError(message)
+    return fail
+
+
+def test_a_word_that_fails_halfway_is_taken_back_not_called_unchanged(grid_root, monkeypatch):
+    """The cell had been made, but its steps were counted only once all of them
+    worked: "nothing was changed", with the new cell still in the grid."""
+    fake, before = _half_written(monkeypatch, grid_root)
+    monkeypatch.setattr(grid3, "_label_cell", _fails("label editor did not take focus"))
+    with pytest.raises(PagesetError, match="did not take focus") as caught:
+        grid3.edit_page(items=[{"label": "new", "slot": 1}],
+                        fingerprint=grid3._fingerprint(fake.active))
+    assert fake.rollbacks == ["undo"] and fake.cells == before
+    assert caught.value.outcome == "rolled_back" and caught.value.page_touched is True
+
+
+def test_a_change_that_fails_halfway_is_taken_back(grid_root, monkeypatch):
+    fake, before = _half_written(monkeypatch, grid_root)
+    monkeypatch.setattr(grid3, "_label_cell", _fails(
+        "Grid 3 stopped answering", lambda: fake.label("he")))
+    with pytest.raises(PagesetError) as caught:
+        grid3.edit_page(changes=[{"slot": 0, "label": "hey"}],
+                        fingerprint=grid3._fingerprint(fake.active))
+    assert fake.rollbacks == ["undo"] and fake.cells == before
+    assert caught.value.outcome == "rolled_back"
+
+
+def test_a_first_step_that_did_nothing_is_still_a_refusal(grid_root, monkeypatch):
+    fake, before = _half_written(monkeypatch, grid_root)
+    monkeypatch.setattr(grid3, "_create_cell", _fails("Create Cell was not accessible"))
+    with pytest.raises(PagesetError) as caught:
+        grid3.edit_page(items=[{"label": "new", "slot": 1}],
+                        fingerprint=grid3._fingerprint(fake.active))
+    assert fake.rollbacks == [] and fake.cells == before
+    assert caught.value.outcome == "refused" and caught.value.page_touched is False
+
+
+def test_text_grid3_only_kept_on_leaving_is_not_called_unchanged(grid_root, monkeypatch):
+    """Text still in an open editor does not mark the grid as edited yet."""
+    fake, _before = _half_written(monkeypatch, grid_root)
+    monkeypatch.setattr(grid3, "_label_cell", _fails("Grid 3 stopped answering"))
+
+    def leave(_auto):
+        fake.cells[(0, 0)] = ("he", "hi there")
+        fake.save()
+
+    monkeypatch.setattr(grid3, "_leave_edit_mode", leave)
+    with pytest.raises(PagesetError) as caught:
+        grid3.edit_page(changes=[{"slot": 0, "label": "hey"}],
+                        fingerprint=grid3._fingerprint(fake.active))
+    assert caught.value.outcome == "unknown" and caught.value.page_touched is True
 
 
 def test_a_failure_before_any_step_is_a_refusal(monkeypatch):

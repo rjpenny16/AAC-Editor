@@ -193,6 +193,41 @@ def test_every_unrepresentable_button_is_named_with_its_reason():
     assert why[("Mixed", "off grid")] == "is not placed on the board's grid"
 
 
+def test_nothing_on_a_board_disappears_without_a_word():
+    """Each of these was dropped, and the import still said it was complete."""
+    board = coughdrop_board("b", "Quiet", 1, 2, [["1", "2", "3"], ["4", None]], [
+        {"id": "1", "label": "same", "background_color": "rgb(255, 255, 170)"},
+        {"id": "2", "label": "tune", "sound_id": "s1", "background_color": "#eee"},
+        {"id": "3", "label": "past the last column"},
+        {"id": "4", "label": "past the last row"},
+        {"id": "1", "label": "same id"},
+    ])
+    other = coughdrop_board("c", "Other", 1, 1, [["1"]], [
+        {"id": "1", "label": "go", "vocalization": "let's go", "load_board": {"id": "b"}},
+    ])
+    boardset = obf.read_bytes(make_obz({"b.obf": board, "c.obf": other}, "b.obf"))
+    why = reasons(boardset)
+    assert why[("Quiet", "past the last column")] == "sits outside the board's grid"
+    assert why[("Quiet", "past the last row")] == "sits outside the board's grid"
+    assert "same id" in why[("Quiet", "same id")]
+    notes = " ".join(boardset["notes"])
+    assert "Recorded sounds on 1 button are" in notes
+    assert "Background colours on 2 buttons are" in notes
+    assert "1 button that opens a board also speaks" in notes
+
+
+def test_an_export_says_when_a_link_loses_its_speech(seeded_pageset):
+    conn = seeded_pageset.conn
+    home = seeded_pageset.find_page_id_by_name("Home Page")
+    food = conn.execute("SELECT UniqueId FROM Page WHERE Title = 'Food'").fetchone()[0]
+    insert_cell(conn, home, "3,1", "eat", json.dumps({"$type": "1", "$values": [
+        {"$type": "3", "MessageAction": 0}, {"$type": "2", "LinkedPageId": food}]}), link=food)
+    conn.execute("UPDATE Button SET Message = 'time to eat' WHERE Label = 'eat'")
+    conn.commit()
+    boardset = obf.export_pageset(conn)
+    assert any("1 button that opens a page also speaks" in note for note in boardset["notes"])
+
+
 def test_a_board_without_a_grid_is_laid_out_in_listed_order():
     board = {"format": "open-board-0.1", "id": 7, "name": "Loose",
              "buttons": [{"id": n, "label": f"w{n}"} for n in range(5)]}

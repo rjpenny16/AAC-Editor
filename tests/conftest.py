@@ -250,3 +250,14 @@ def _isolated_operation_log(tmp_path_factory, monkeypatch):
     folder = tmp_path_factory.mktemp("oplog")
     monkeypatch.setattr(oplog, "log_dir", lambda: str(folder))
     return folder
+
+
+@pytest.fixture(autouse=True)
+def no_engine_probe(monkeypatch, request):
+    """Unit tests stub the suggestion engine; asking whether it is ready must
+    not start a real one behind them. The real-model tests keep the check."""
+    if "smoke_localai" in request.fixturenames:
+        return
+    from tdsnap.web import localai
+
+    monkeypatch.setattr(localai, "_probe_in_background", lambda: None)

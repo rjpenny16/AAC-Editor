@@ -342,6 +342,27 @@ test.describe('beginner word-adding regressions', () => {
     await expect(page.locator('#chip-note')).toContainText('pear is already');
   });
 
+  test('a saved rename counts at once, not after the dialog has finished closing', async ({ page }) => {
+    await mockTD(page, { layout: defaultLayout('Eating', {
+      content_readable: true,
+      buttons: [{ slot: 0, label: 'apple', message: '', editable: true }],
+      free_slots: [1, 2, 3, 4, 5],
+    }) });
+    await existingItems(page);
+    await page.locator('#preview .cell.existing').filter({ hasText: 'apple' }).click();
+    await page.locator('#edit-label').fill('pear');
+    // One task, so nothing the browser queued on closing has run in between.
+    await page.evaluate(() => {
+      document.getElementById('edit-save').click();
+      const input = document.getElementById('word-input');
+      input.value = 'apple, pear';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('word-add-btn').click();
+    });
+    await expect(page.locator('.chip-body')).toHaveText(['apple']);
+    await expect(page.locator('#chip-note')).toContainText('pear is already');
+  });
+
   test('changing pages does not carry a pending removal to the same label on another page', async ({ page }) => {
     let current = 'Eating';
     await mockTD(page, {
@@ -1375,6 +1396,28 @@ test('live monitoring follows an existing TD Snap page and keeps the full list',
   await expect(page.locator('#parent-select option')).toHaveCount(4);
 });
 
+test('the suggestion panel asks again while the model is being checked', async ({ page }) => {
+  // It used to ask once, so "Checking the suggestion model…" stayed on screen
+  // until the app was reloaded, although the check had finished long before.
+  let asked = 0;
+  await page.route('**/api/ai/status*', (route) => {
+    asked += 1;
+    return fulfillJson(route, readyStatus(asked < 3 ? {
+      ai: {
+        ...AI_DOWNLOADING, summary: 'Checking the suggestion model…', checking: true,
+      },
+    } : {}));
+  });
+  await mockTD(page);
+  await existingItems(page);
+  await expect(page.locator('#ai-panel')).toHaveAttribute('data-ai-state', 'ready', {
+    timeout: 12000,
+  });
+  const settled = asked;
+  await page.waitForTimeout(2500);
+  expect(asked).toBe(settled); // and stops once there is an answer
+});
+
 test('page suggestions are visible while typing', async ({ page }) => {
   await mockTD(page);
   await connect(page);
@@ -2197,6 +2240,7 @@ test.describe('never lose work: settings, drafts, and undo', () => {
     await expect(page.locator('#settings-panel-list')).toContainText('localhost:11434');
     expect(await blockingViolations(page)).toEqual([]);
 
+    page.once('dialog', (dialog) => dialog.accept());
     await page.locator('#settings-clear-btn').click();
     await expect(page.locator('#settings-panel-status')).toContainText('Cleared');
     await expect(page.locator('#settings-panel-list')).toContainText('Nothing saved yet');
@@ -2211,6 +2255,7 @@ test.describe('never lose work: settings, drafts, and undo', () => {
       : route.fallback());
     await openEditor(page);
     await page.locator('#settings-panel-btn').click();
+    page.once('dialog', (dialog) => dialog.accept());
     await page.locator('#settings-clear-btn').click();
     await expect(page.locator('#settings-panel-status')).toContainText('Couldn’t clear saved data');
     await expect(page.locator('#settings-panel-list')).toContainText('tdsnap');
@@ -2238,7 +2283,9 @@ test.describe('never lose work: settings, drafts, and undo', () => {
       return route.continue();
     });
     await page.goto(BASE_URL);
-    await expect(page.locator('#step-welcome')).toBeVisible();
+    await expect(page.locator('#starting-help')).toContainText('Settings unreadable.');
+    await page.locator('#starting-continue').click();
+    await expect(page.locator('#step-load')).toBeVisible();
     await page.locator('#settings-panel-btn').click();
     await expect(page.locator('#settings-panel-list')).toContainText('Couldn’t read saved data');
     const failed = await page.evaluate(async () => {
@@ -3715,6 +3762,7 @@ test.describe('reusable topic templates', () => {
     // Sorted by name, so Swimming is first and Zoo second.
     await expect(page.locator('#template-list li strong')).toHaveText(['Swimming', 'Zoo']);
 
+    page.once('dialog', (dialog) => dialog.accept());
     await page.locator('#template-list button[aria-label="Delete template Swimming"]').click();
     await expect(page.locator('#template-list li strong')).toHaveText(['Zoo']);
     await expect(page.locator('#template-save-hint')).toContainText('Deleted “Swimming”');
@@ -3734,6 +3782,7 @@ test.describe('reusable topic templates', () => {
       ? fulfillJson(route, { ok: false, error: 'Could not save settings.' }, 500)
       : route.fallback());
 
+    page.once('dialog', (dialog) => dialog.accept());
     await page.locator('#template-list button[aria-label="Delete template Swimming"]').click();
     await expect(page.locator('#template-save-hint')).toContainText('could not be deleted');
     await expect(page.locator('#template-list li strong')).toHaveText(['Swimming']);
@@ -3756,6 +3805,7 @@ test.describe('reusable topic templates', () => {
     await expect(page.locator('#settings-panel-list')).toContainText('Saved templates');
     await expect(page.locator('#settings-panel-list')).toContainText('Swimming, Zoo');
 
+    page.once('dialog', (dialog) => dialog.accept());
     await page.locator('#settings-clear-btn').click();
     await expect(page.locator('#settings-panel-list')).toContainText('Nothing saved yet');
   });
@@ -4978,6 +5028,7 @@ test.describe('welcome and how much help to show', () => {
     await page.locator('#settings-panel-btn').click();
     await expect(page.locator('#settings-panel-list')).toContainText('How much help you asked for');
     await expect(page.locator('#settings-panel-list')).toContainText('New to this');
+    page.once('dialog', (dialog) => dialog.accept());
     await page.locator('#settings-clear-btn').click();
     await expect(page.locator('#settings-panel-status')).toContainText('Cleared');
     await page.goto(BASE_URL);
@@ -5321,6 +5372,7 @@ test.describe('private by default: what is kept, and what can leave', () => {
     await mockTD(page);
     await openEditor(page);
     await page.locator('#settings-panel-btn').click();
+    page.once('dialog', (dialog) => dialog.accept());
     await page.locator('#settings-clear-btn').click();
 
     const status = page.locator('#settings-panel-status');
@@ -5337,6 +5389,7 @@ test.describe('private by default: what is kept, and what can leave', () => {
     await mockTD(page);
     await openEditor(page);
     await page.locator('#settings-panel-btn').click();
+    page.once('dialog', (dialog) => dialog.accept());
     await page.locator('#settings-clear-btn').click();
     const status = page.locator('#settings-panel-status');
     await expect(status).toContainText('Cleared');
@@ -5559,9 +5612,30 @@ test.describe('quitting and coming back', () => {
     await expect(page.locator('#recover-banner')).toBeVisible();
     await expect(page.locator('#recover-banner-text')).toContainText('client.sps');
     page.once('dialog', (dialog) => dialog.accept());
+    // The list is read again for the next copy, and may still hold this one.
+    const listed = page.waitForResponse('**/api/pageset/recoverable');
     await page.locator('#recover-discard-btn').click();
+    await listed;
+    await page.evaluate(() => new Promise((resolve) => { setTimeout(resolve, 50); }));
     await expect(page.locator('#recover-banner')).toBeHidden();
     await expect.poll(() => closed).toBe(1);
+  });
+
+  test('an unsaved copy waits while something else is open', async ({ page }) => {
+    await mockTD(page);
+    await page.route('**/api/pageset/recoverable', (route) => fulfillJson(route, {
+      ok: true,
+      sessions: [{ session_id: 'old-session', filename: 'client.sps', edits: 2,
+        modified: 1700000000 }],
+    }));
+    await connect(page);
+    const remembered = () => page.evaluate(() => JSON.stringify(window.sessionStorage));
+    const before = await remembered();
+    await page.locator('#recover-open-btn').click();
+    await expect(page.locator('#recover-banner')).toBeVisible();
+    await expect(page.locator('#recover-banner-text')).toContainText('client.sps');
+    await expect(page.locator('#recover-banner-text')).toContainText('at the top');
+    expect(await remembered()).toBe(before);
   });
 
   test('an unsaved copy from last time can be opened again', async ({ page }) => {
@@ -5770,4 +5844,709 @@ test('the model download poll stops after repeated failures and says so', async 
   expect(polls).toBeLessThanOrEqual(10);
   await openSuggestions(page);
   await expect(page.locator('#ai-progress-text')).toContainText('stopped hearing');
+});
+
+/* Work somebody has planned but not applied lives only in this window. These
+ * tests pin the ways it used to disappear without a word: a run that stopped,
+ * a page that could not be read, a detour, an undo, an import.
+ */
+test.describe('planned work is never dropped silently', () => {
+  const button = (slot, label) => ({
+    slot, label, message: null, function: null, symbol: true, editable: true, locked_reason: null,
+  });
+  const CONTENT = {
+    Eating: [button(0, 'aple'), button(1, 'pear')],
+    Games: [button(0, 'chess')],
+    Swimming: [],
+  };
+  const layoutOf = (name) => defaultLayout(name, {
+    buttons: CONTENT[name] || [], free_slots: [2, 3, 4, 5], content_readable: true,
+  });
+
+  async function mockPages(page, options = {}) {
+    await mockTD(page, {
+      status: options.status || defaultStatus({ pages: ['Eating', 'Games', 'Swimming'] }),
+      layout: options.layout || ((requested) => layoutOf(requested || 'Eating')),
+    });
+  }
+
+  async function removePear(page) {
+    await page.locator('#preview .cell.existing').filter({ hasText: 'pear' }).click();
+    await page.locator('#edit-remove').click();
+    await expect(page.locator('#preview .cell.marked-removed')).toHaveCount(1);
+  }
+
+  async function addWord(page, word) {
+    await page.locator('#word-input').fill(word);
+    await page.locator('#word-input').press('Enter');
+  }
+
+  async function goTo(page, name) {
+    await page.locator('#wizard-items .wizard-back').click();
+    await page.locator('#parent-select').selectOption(name);
+    await page.locator('#wizard-destination .wizard-next').click();
+    await expect(page.locator('#wizard-items')).toBeVisible();
+    await expect(page.locator('#current-page-label')).toHaveText(name);
+  }
+
+  const asksToLeave = (page) => page.evaluate(() => {
+    const event = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+
+  async function queueWord(page, word) {
+    await addWord(page, word);
+    await page.locator('#build-btn').click();
+    await page.locator('#queue-add-btn').click();
+    await expect(page.locator('#wizard-items')).toBeVisible();
+  }
+
+  const batchReply = (results) => (route) => fulfillJson(route, {
+    ok: true, applied: results.filter((item) => item.status === 'applied').length,
+    undo_page: null, undo: null,
+    results: results.map((item) => item.status === 'applied'
+      ? { ...item, report: { page: item.page, buttons: 1, changed: 0, removed: 0, moved: 0,
+        checks: { td_snap_edit: 'pass' }, warnings: [] } }
+      : item),
+  });
+
+  test('pages a stopped run did not apply stay in the queue', async ({ page }) => {
+    await mockPages(page);
+    await page.route('**/api/tdsnap/batch', batchReply([
+      { page: 'Eating', status: 'applied' },
+      { page: 'Games', status: 'failed', outcome: 'rolled_back', error: 'TD Snap did not verify it.' },
+      { page: 'Swimming', status: 'skipped' },
+    ]));
+    await existingItems(page);
+    await queueWord(page, 'apple');
+    await goTo(page, 'Games');
+    await removeChessAndQueue(page);
+    await goTo(page, 'Swimming');
+    await queueWord(page, 'splash');
+    await page.locator('#queue-review-btn').click();
+    await page.locator('#confirm-update-btn').click();
+    await expect(page.locator('#success-state')).toBeVisible();
+    await expect(page.locator('#result-sub')).toContainText('still in the queue');
+    expect(await asksToLeave(page)).toBe(true);
+
+    await page.locator('#another-btn').click();
+    await expect(page.locator('#wizard-items')).toBeVisible();
+    await expect(page.locator('#queue-list li')).toHaveCount(2);
+    await expect(page.locator('#queue-list li').nth(0)).toContainText('Games');
+    await expect(page.locator('#queue-list li').nth(0)).toContainText('TD Snap did not verify it.');
+    await expect(page.locator('#queue-list li').nth(1)).toContainText('Swimming');
+
+    // The page may have moved on since it was reviewed, so its work can be
+    // taken back out and reviewed again: the words and the removal alike.
+    await page.locator('#queue-list button[aria-label="Change what is queued for Games"]').click();
+    await expect(page.locator('#current-page-label')).toHaveText('Games');
+    await expect(page.locator('#queue-list li')).toHaveCount(1);
+    await expect(page.locator('#chipbox .chip')).toHaveCount(1);
+    await expect(page.locator('#chipbox .chip-body')).toContainText('checkers');
+    await expect(page.locator('#preview .cell.marked-removed')).toHaveCount(1);
+  });
+
+  async function removeChessAndQueue(page) {
+    await page.locator('#preview .cell.existing').filter({ hasText: 'chess' }).click();
+    await page.locator('#edit-remove').click();
+    await expect(page.locator('#preview .cell.marked-removed')).toHaveCount(1);
+    await queueWord(page, 'checkers');
+  }
+
+  test('taking a page out of the queue does not replace work already open', async ({ page }) => {
+    await mockPages(page);
+    await existingItems(page);
+    await queueWord(page, 'apple');
+    await goTo(page, 'Games');
+    await addWord(page, 'go');
+    await page.locator('#queue-list button[aria-label="Change what is queued for Eating"]').click();
+    await expect(page.locator('#chip-note')).toContainText('Finish or remove');
+    await expect(page.locator('#queue-list li')).toHaveCount(1);
+    await expect(page.locator('#chipbox .chip-body')).toContainText('go');
+  });
+
+  test('taking a page out of the queue does not replace newer changes kept for it', async ({ page }) => {
+    await mockPages(page);
+    await existingItems(page);
+    await goTo(page, 'Games');
+    await removeChessAndQueue(page);
+    await page.locator('#preview .cell.existing').filter({ hasText: 'chess' }).click();
+    await page.locator('#edit-label').fill('chess set');
+    await page.locator('#edit-label').press('Enter');
+    await expect(page.locator('#preview')).toContainText('chess set');
+    await goTo(page, 'Eating');
+    await page.locator('#queue-list button[aria-label="Change what is queued for Games"]').click();
+    await expect(page.locator('#chip-note')).toContainText('newer changes');
+    await expect(page.locator('#queue-list li')).toHaveCount(1);
+    await expect(page.locator('#current-page-label')).toHaveText('Eating');
+    await goTo(page, 'Games');
+    await expect(page.locator('#preview')).toContainText('chess set');
+  });
+
+  test('going back from undoing an applied edit starts fresh, and guards what comes next', async ({ page }) => {
+    await mockPages(page);
+    await page.route('**/api/tdsnap/edit-plan', (route) => fulfillJson(route, {
+      ok: true, page: 'Eating', buttons: 1, changed: 0, removed: 0, moved: 0, warnings: [],
+      checks: { td_snap_edit: 'pass' },
+      undo: { page: 'Eating', grid: { cols: 3, rows: 2 }, warnings: [],
+        restores: { adds: [], changes: [], removals: [{ label: 'melon', message: null }], moves: [] } },
+    }));
+    await existingItems(page);
+    await addWord(page, 'melon');
+    await page.locator('#build-btn').click();
+    await page.locator('#confirm-update-btn').click();
+    await expect(page.locator('#success-state')).toBeVisible();
+    await page.locator('#undo-edit-btn').click();
+    await page.locator('#review-back-btn').click();
+    await expect(page.locator('#wizard-items')).toBeVisible();
+    await expect(page.locator('#chipbox .chip')).toHaveCount(0);
+    await removePear(page);
+    expect(await asksToLeave(page)).toBe(true);
+    await goTo(page, 'Games');
+    await expect(page.locator('#chip-note')).toContainText('is kept');
+  });
+
+  test('a lost answer to a queued run never says nothing was changed', async ({ page }) => {
+    await mockPages(page);
+    await page.route('**/api/tdsnap/batch', (route) => route.abort('connectionreset'));
+    // One page went in and the next was refused: the run as a whole says refused.
+    await page.route('**/api/operation-result/*', (route) => fulfillJson(route, {
+      ok: true, known: true, done: true, outcome: 'refused', op: 'beef', succeeded: true,
+    }));
+    await existingItems(page);
+    await queueWord(page, 'apple');
+    await goTo(page, 'Games');
+    await queueWord(page, 'go');
+    await page.locator('#queue-review-btn').click();
+    await page.locator('#confirm-update-btn').click();
+    const error = page.locator('#review-error');
+    await expect(error).toContainText('some of the queued pages may have been changed');
+    await expect(error).not.toContainText('Nothing was changed');
+    await expect(error).not.toContainText('safe to try again');
+  });
+
+  test('buttons that were not in the batch are still there after it', async ({ page }) => {
+    await mockPages(page);
+    await page.route('**/api/tdsnap/batch', batchReply([{ page: 'Eating', status: 'applied' }]));
+    await existingItems(page);
+    await queueWord(page, 'apple');
+    await goTo(page, 'Games');
+    await addWord(page, 'go');
+    await page.locator('#queue-review-btn').click();
+    await page.locator('#confirm-update-btn').click();
+    await expect(page.locator('#success-state')).toBeVisible();
+    expect(await asksToLeave(page)).toBe(true);
+
+    await page.locator('#another-btn').click();
+    await expect(page.locator('#current-page-label')).toHaveText('Games');
+    await expect(page.locator('#chipbox .chip-body')).toContainText('go');
+  });
+
+  test('undoing the last change keeps what was planned since', async ({ page }) => {
+    await mockPages(page);
+    const undo = {
+      page: 'Eating', grid: { cols: 3, rows: 2 }, warnings: [],
+      restores: { adds: [], changes: [], removals: [{ label: 'kiwi', message: null }], moves: [] },
+    };
+    await page.route('**/api/tdsnap/last-edit', (route) => fulfillJson(route, { ok: true, undo }));
+    await page.route('**/api/tdsnap/undo', (route) => fulfillJson(route, {
+      ok: true, page: 'Eating', buttons: 0, changed: 0, removed: 1, moved: 0, undone: true,
+      undo: null, warnings: [], checks: { undone: 'pass' },
+    }));
+    await existingItems(page);
+    await addWord(page, 'melon');
+    await removePear(page);
+    await page.locator('#undo-last-btn').click();
+    await page.locator('#confirm-update-btn').click();
+    await expect(page.locator('#success-state')).toBeVisible();
+    expect(await asksToLeave(page)).toBe(true);
+
+    await page.locator('#another-btn').click();
+    await expect(page.locator('#wizard-items')).toBeVisible();
+    await expect(page.locator('#chipbox .chip-body')).toContainText('melon');
+    await expect(page.locator('#preview .cell.marked-removed')).toHaveCount(1);
+  });
+
+  test('changes planned on one page wait there while another is open', async ({ page }) => {
+    await mockPages(page);
+    await existingItems(page);
+    await removePear(page);
+    await goTo(page, 'Games');
+    await expect(page.locator('#preview .cell.marked-removed')).toHaveCount(0);
+    await expect(page.locator('#chip-note')).toContainText('1 planned change to “Eating” is kept');
+    expect(await asksToLeave(page)).toBe(true);
+
+    await goTo(page, 'Eating');
+    await expect(page.locator('#preview .cell.marked-removed')).toHaveCount(1);
+  });
+
+  test('a page that could not be read for a moment keeps its planned changes', async ({ page }) => {
+    let broken = false;
+    await mockPages(page, {
+      layout: (requested, route) => {
+        if (!broken) return layoutOf(requested || 'Eating');
+        void fulfillJson(route, { ok: false, error: 'TD Snap changed pages.' }, 400);
+        return null;
+      },
+    });
+    await existingItems(page);
+    await removePear(page);
+    broken = true;
+    await page.locator('#wizard-items .wizard-back').click();
+    await page.locator('#parent-select').selectOption('Games');
+    await expect(page.locator('#parent-capacity')).toContainText('could not be loaded');
+    expect(await asksToLeave(page)).toBe(true);
+    broken = false;
+    await page.locator('#parent-select').selectOption('Eating');
+    await page.locator('#wizard-destination .wizard-next').click();
+    await expect(page.locator('#preview .cell.marked-removed')).toHaveCount(1);
+  });
+
+  test('looking at Create a new page and going back keeps planned changes', async ({ page }) => {
+    await mockPages(page);
+    await existingItems(page);
+    await removePear(page);
+    await page.locator('#create-page-btn').click();
+    await expect(page.locator('#wizard-title')).toBeVisible();
+    expect(await asksToLeave(page)).toBe(true);
+    await page.locator('#wizard-title .wizard-back').click();
+    await expect(page.locator('#wizard-items')).toBeVisible();
+    await expect(page.locator('#preview .cell.marked-removed')).toHaveCount(1);
+  });
+
+  test('TD Snap opening another page keeps the changes planned on this one', async ({ page }) => {
+    let visible = 'Eating';
+    await mockPages(page, {
+      status: () => defaultStatus({ page: visible, pages: ['Eating', 'Games', 'Swimming'] }),
+      layout: (requested) => layoutOf(requested || visible),
+    });
+    await existingItems(page);
+    await removePear(page);
+    await addWord(page, 'melon');
+    visible = 'Games';
+    await expect(page.locator('#current-page-label')).toHaveText('Games', { timeout: 10_000 });
+    await expect(page.locator('#chip-note')).toContainText('1 planned change to “Eating” is kept');
+    await expect(page.locator('#chip-note')).toContainText('TD Snap is now showing “Games”');
+    visible = 'Eating';
+    await expect(page.locator('#current-page-label')).toHaveText('Eating', { timeout: 10_000 });
+    await expect(page.locator('#preview .cell.marked-removed')).toHaveCount(1);
+  });
+
+  const DRAFT = {
+    provider: 'tdsnap', operation: 'existing', page_style: 'words', active_fn: '',
+    target_page: 'Games', title: '', saved_at: 1700000000,
+    items: [{ label: 'go', message: null, fn: '', slot: 3, symbol: true, symbol_query: null }],
+  };
+
+  async function resume(page, draft) {
+    await mockSettings(page, { draft });
+    await mockPages(page);
+    await openEditor(page);
+    await page.locator('#draft-resume-btn').click();
+    await page.locator('#live-connect-btn').click();
+  }
+
+  test('a resumed draft goes back to the page it was for', async ({ page }) => {
+    await resume(page, DRAFT);
+    await expect(page.locator('#current-page-label')).toHaveText('Games');
+    await expect(page.locator('#chipbox .chip-body')).toContainText('go');
+    await page.locator('#build-btn').click();
+    await expect(page.locator('#review-target')).toHaveText('Games');
+  });
+
+  test('a resumed new page keeps its name and is still a new page', async ({ page }) => {
+    await resume(page, { ...DRAFT, operation: 'new', target_page: '', title: 'Board games' });
+    await expect(page.locator('#wizard-title')).toBeVisible();
+    await expect(page.locator('#title-input')).toHaveValue('Board games');
+    await page.locator('#wizard-title .wizard-next').click();
+    await page.locator('#wizard-destination .wizard-next').click();
+    await expect(page.locator('#chipbox .chip-body')).toContainText('go');
+    await page.locator('#build-btn').click();
+    await expect(page.locator('#review-action')).toHaveText('Create Board games with 1 button');
+  });
+
+  test('a resumed draft whose page is not here says where its buttons went', async ({ page }) => {
+    await resume(page, { ...DRAFT, target_page: 'Dinosaurs' });
+    await expect(page.locator('#wizard-items')).toBeVisible();
+    await expect(page.locator('#chipbox .chip-body')).toContainText('go');
+    await expect(page.locator('#chip-note')).toContainText('“Dinosaurs”');
+    await expect(page.locator('#chip-note')).toContainText('“Eating”');
+  });
+
+  test('Clear all asks first, and names the unsaved copy it would delete', async ({ page }) => {
+    const store = await mockSettings(page, { preferences: { provider: 'tdsnap' } });
+    await mockPages(page);
+    await page.route('**/api/pageset/recoverable', (route) => fulfillJson(route, {
+      ok: true, sessions: [
+        { session_id: 'old', filename: 'client.sps', edits: 2, modified: 1700000000 }],
+    }));
+    await openEditor(page);
+    await page.locator('#settings-panel-btn').click();
+    const messages = [];
+    page.once('dialog', (dialog) => { messages.push(dialog.message()); return dialog.dismiss(); });
+    await page.locator('#settings-clear-btn').click();
+    await expect.poll(() => messages.length).toBe(1);
+    expect(messages[0]).toContain('client.sps');
+    expect(store.preferences.provider).toBe('tdsnap');
+
+    page.once('dialog', (dialog) => dialog.accept());
+    await page.locator('#settings-clear-btn').click();
+    await expect(page.locator('#settings-panel-status')).toContainText('Cleared');
+    expect(store.preferences).toEqual({});
+    // The banner no longer offers a copy that is gone.
+    await expect(page.locator('#recover-banner')).toBeHidden();
+  });
+
+  test('deleting a template asks first', async ({ page }) => {
+    const store = await mockSettings(page, { templates: [
+      { name: 'Zoo', page_style: 'words', saved_at: 2, items: [{ label: 'Lion', message: null, fn: '', slot: null, symbol: true, symbol_query: null }] },
+    ] });
+    await mockPages(page);
+    await existingItems(page);
+    await page.locator('#templates-btn').click();
+    const messages = [];
+    page.once('dialog', (dialog) => { messages.push(dialog.message()); return dialog.dismiss(); });
+    await page.locator('#template-list button[aria-label="Delete template Zoo"]').click();
+    await expect.poll(() => messages.length).toBe(1);
+    expect(messages[0]).toContain('Zoo');
+    expect(store.templates).toHaveLength(1);
+  });
+
+  test('discarding one unsaved copy offers the next', async ({ page }) => {
+    const sessions = ['a.sps', 'b.sps'].map((filename, index) => (
+      { session_id: `old-${index}`, filename, edits: 1, modified: 1700000000 - index }));
+    await mockPages(page);
+    await page.route('**/api/pageset/recoverable', (route) => fulfillJson(route, { ok: true, sessions }));
+    await page.route('**/api/pageset/old-*/close', (route) => {
+      sessions.shift();
+      return fulfillJson(route, { ok: true });
+    });
+    await openEditor(page);
+    await expect(page.locator('#recover-banner-text')).toContainText('a.sps');
+    page.once('dialog', (dialog) => dialog.accept());
+    await page.locator('#recover-discard-btn').click();
+    await expect(page.locator('#recover-banner-text')).toContainText('b.sps');
+    await expect(page.locator('#recover-banner')).toBeVisible();
+  });
+
+  test('the window asks before closing on planned work', async ({ page }) => {
+    await mockPages(page);
+    await existingItems(page);
+    expect(await page.evaluate(() => window.aacMayClose())).toBe(true);
+    await addWord(page, 'melon');
+    const messages = [];
+    page.once('dialog', (dialog) => { messages.push(dialog.message()); return dialog.dismiss(); });
+    expect(await page.evaluate(() => window.aacMayClose())).toBe(false);
+    expect(messages[0]).toContain('will be lost');
+    page.once('dialog', (dialog) => dialog.accept());
+    expect(await page.evaluate(() => window.aacMayClose())).toBe(true);
+  });
+});
+
+test.describe('planned work in an exported file', () => {
+  const pages = [{ id: 1, title: 'Home' }, { id: 2, title: 'Eating' }];
+
+  async function openFile(page, { unsaved = () => true } = {}) {
+    await page.route('**/api/pageset', (route) => fulfillJson(route, {
+      ok: true, session_id: 'file-session', filename: 'sample.sps', schema_version: '4.13',
+      grid: { cols: 3, rows: 2 }, pages, baseline_problems: [],
+    }));
+    await page.route('**/api/pageset/file-session', (route) => fulfillJson(route, {
+      ok: true, session_id: 'file-session', filename: 'sample.sps', pages, edits: 1,
+      unsaved: unsaved(),
+    }));
+    await page.route('**/api/pageset/file-session/pages', (route) =>
+      fulfillJson(route, { ok: true, pages }));
+    await page.route('**/api/pageset/file-session/page/*/layout', (route) => fulfillJson(route, {
+      ok: true, page: route.request().url().includes('/page/1/') ? 'Home' : 'Eating',
+      grid: { cols: 3, rows: 2 }, buttons: [], free_slots: [0, 1, 2, 3, 4, 5],
+      content_readable: false, fingerprint: 'v1',
+    }));
+    await page.route('**/api/pageset/file-session/page/*/buttons', (route) => fulfillJson(route, {
+      ok: true, buttons: 1, edits: 1, checks: { sqlite_integrity: 'pass' },
+    }));
+    await openEditor(page);
+    await page.locator('#provider-file').click();
+    await page.locator('#file-input').setInputFiles({
+      name: 'sample.sps', mimeType: 'application/octet-stream', buffer: Buffer.from('x'),
+    });
+    await expect(page.locator('#wizard-destination')).toBeVisible();
+  }
+
+  async function addWord(page, word) {
+    await page.locator('#word-input').fill(word);
+    await page.locator('#word-input').press('Enter');
+  }
+
+  test('importing whole boards keeps the buttons planned beside them', async ({ page }) => {
+    const cells = [{ row: 0, col: 0, label: 'want', message: null, border: null, link: null }];
+    await page.route('**/api/obf/read', (route) => fulfillJson(route, {
+      ok: true, filename: 'core.obz', boardset: {
+        format: 'open-board-0.1', root: 'core', skipped: [], notes: [],
+        boards: ['core', 'food'].map((id) => ({ id, name: id, rows: 1, columns: 1, cells })),
+      },
+    }));
+    await openFile(page);
+    await page.route('**/api/pageset/file-session/boards', (route) => fulfillJson(route, {
+      ok: true, filename: 'core.obz', fingerprint: 'plan-v1', plan: {
+        grid: { cols: 3, rows: 2 }, root: 'core', parent: { id: 1, title: 'Home' }, skipped: [],
+        notes: [], counts: { pages: 1, buttons: 1, links: 0 },
+        pages: [{ board_id: 'core', title: 'core', name: 'core', renamed: false, rearranged: false,
+          source_grid: { rows: 1, cols: 1 },
+          cells: [{ slot: 0, label: 'want', message: null, border_color: null, link: null }] }],
+      },
+    }));
+    await page.route('**/api/pageset/file-session/boards/apply', (route) => fulfillJson(route, {
+      ok: true, pages: 1, buttons: 1, links: 0, edits: 1, checks: { sqlite_integrity: 'pass' },
+      root: { id: 7, title: 'core' }, parent: { id: 1, title: 'Home' },
+    }));
+    await page.locator('#wizard-destination .wizard-next').click();
+    await addWord(page, 'melon');
+    await page.locator('#boards-btn').click();
+    await page.locator('#boards-file').setInputFiles({
+      name: 'core.obz', mimeType: 'application/zip', buffer: Buffer.from('PK'),
+    });
+    await page.locator('#boards-pages-btn').click();
+    await page.locator('#confirm-update-btn').click();
+    await expect(page.locator('#success-state')).toBeVisible();
+    await page.locator('#another-btn').click();
+    await expect(page.locator('#wizard-items')).toBeVisible();
+    await expect(page.locator('#chipbox .chip-body')).toContainText('melon');
+  });
+
+  test('a resumed draft opens the page it was for', async ({ page }) => {
+    await mockSettings(page, { draft: {
+      provider: 'file', operation: 'existing', page_style: 'words', active_fn: '',
+      target_page: 'Eating', title: '', saved_at: 1700000000,
+      items: [{ label: 'melon', message: null, fn: '', slot: 3, symbol: true, symbol_query: null }],
+    } });
+    await page.goto(BASE_URL);
+    await page.locator('#draft-resume-btn').click();
+    await openFileAfterResume(page);
+    await expect(page.locator('#parent-select')).toHaveValue('2');
+    await page.locator('#wizard-destination .wizard-next').click();
+    await expect(page.locator('#current-page-label')).toHaveText('Eating');
+    await expect(page.locator('#chipbox .chip-body')).toContainText('melon');
+  });
+
+  async function openFileAfterResume(page) {
+    await page.route('**/api/pageset', (route) => fulfillJson(route, {
+      ok: true, session_id: 'file-session', filename: 'sample.sps', schema_version: '4.13',
+      grid: { cols: 3, rows: 2 }, pages, baseline_problems: [],
+    }));
+    await page.route('**/api/pageset/file-session/page/*/layout', (route) => fulfillJson(route, {
+      ok: true, page: route.request().url().includes('/page/1/') ? 'Home' : 'Eating',
+      grid: { cols: 3, rows: 2 }, buttons: [], free_slots: [0, 1, 2, 3, 4, 5],
+      content_readable: false, fingerprint: 'v1',
+    }));
+    await page.locator('#provider-file').click();
+    await page.locator('#file-input').setInputFiles({
+      name: 'sample.sps', mimeType: 'application/octet-stream', buffer: Buffer.from('x'),
+    });
+    await expect(page.locator('#wizard-destination')).toBeVisible();
+  }
+
+  test('a download counts as saved only once AAC Editor has sent it', async ({ page }) => {
+    let unsaved = true;
+    await openFile(page, { unsaved: () => unsaved });
+    await page.route('**/api/pageset/file-session/download', (route) => route.fulfill({
+      status: 200, contentType: 'application/octet-stream', body: 'x',
+      headers: { 'Content-Disposition': 'attachment; filename="sample.edited.sps"' },
+    }));
+    await page.locator('#wizard-destination .wizard-next').click();
+    await addWord(page, 'melon');
+    await page.locator('#build-btn').click();
+    await page.locator('#confirm-update-btn').click();
+    await expect(page.locator('#success-state')).toBeVisible();
+    const save = page.locator('#header-save-btn');
+    await save.click();
+    const checked = page.waitForResponse('**/api/pageset/file-session');
+    await checked;
+    await expect(save).toHaveText('Save edited copy');
+    unsaved = false;
+    await expect(save).toHaveText('Save again');
+  });
+});
+
+/* The first screen used to stay completely blank until the app's own files and
+ * two requests had all arrived, and for good if any one of them never did. */
+test.describe('starting up', () => {
+  test('says it is starting straight away, then gets out of the way', async ({ page }) => {
+    let answer;
+    const held = new Promise((resolve) => { answer = resolve; });
+    await page.route('**/api/config', async (route) => { await held; await route.continue(); });
+    await page.goto(BASE_URL);
+    await expect(page.locator('#starting-heading')).toBeVisible();
+    await expect(page.locator('#starting-help')).toBeHidden();
+    answer();
+    await expect(page.locator('#step-load')).toBeVisible();
+    await expect(page.locator('#step-starting')).toBeHidden();
+  });
+
+  test('a file that never loads leaves a way to try again, not a blank window', async ({ page }) => {
+    let broken = true;
+    await page.route('**/static/templates.js', (route) => broken ? route.abort() : route.continue());
+    await page.goto(BASE_URL);
+    await expect(page.locator('#starting-help')).toBeVisible({ timeout: 15_000 });
+    broken = false;
+    await page.locator('#starting-retry').click();
+    await expect(page.locator('#step-load')).toBeVisible();
+  });
+
+  test('an app that is not answering is named, with Try again', async ({ page }) => {
+    let broken = true;
+    await page.route('**/api/config', (route) => broken ? route.abort() : route.continue());
+    await page.goto(BASE_URL);
+    await expect(page.locator('#starting-heading')).toHaveText('AAC Editor could not start');
+    await expect(page.locator('#starting-help')).toContainText('not answering');
+    await expect(page.locator('#step-load')).toBeHidden();
+    expect((await new AxeBuilder({ page }).include('#step-starting').analyze()).violations).toEqual([]);
+    broken = false;
+    await page.locator('#starting-retry').click();
+    await expect(page.locator('#step-load')).toBeVisible();
+  });
+
+  test('settings that cannot be read are explained instead of looking like a first run', async ({ page }) => {
+    await page.route('**/api/settings', (route) => fulfillJson(route, {
+      ok: false, error: 'AAC Editor could not read its saved settings just now.',
+    }, 400));
+    await page.goto(BASE_URL);
+    await expect(page.locator('#starting-help')).toContainText('could not read its saved settings');
+    await expect(page.locator('#step-welcome')).toBeHidden();
+    await page.locator('#starting-continue').click();
+    await expect(page.locator('#step-load')).toBeVisible();
+    await expect(page.locator('#step-welcome')).toBeHidden();
+  });
+});
+
+test.describe('small things that left people stuck', () => {
+  const nativeFile = async (page, api) => {
+    await page.addInitScript((methods) => {
+      window.pywebview = { api: Object.fromEntries(Object.entries(methods)
+        .map(([name, value]) => [name, async () => value])) };
+    }, api);
+    await page.route('**/api/config', (route) => fulfillJson(route, {
+      ok: true, token: 'test-token', native: true, elevated: false }));
+    await page.route('**/api/pageset/s1/page/*/layout', (route) => fulfillJson(route, {
+      ok: true, page: 'Home', grid: { cols: 3, rows: 2 }, buttons: [],
+      free_slots: [0, 1, 2, 3, 4, 5], content_readable: false, fingerprint: 'v1' }));
+    await page.route('**/api/pageset/s1/pages', (route) => fulfillJson(route, {
+      ok: true, pages: [{ id: 1, title: 'Home' }] }));
+    await page.route('**/api/pageset/s1/page/*/buttons', (route) => fulfillJson(route, {
+      ok: true, buttons: 1, edits: 1, checks: { sqlite_integrity: 'pass' } }));
+  };
+  const OPENED = { ok: true, session_id: 's1', filename: 'home.sps', schema_version: '4.13',
+    grid: { cols: 3, rows: 2 }, pages: [{ id: 1, title: 'Home' }], baseline_problems: [] };
+
+  async function editThenLeaveTheResult(page) {
+    await openEditor(page);
+    await page.locator('#provider-file').click();
+    await page.locator('#live-connect-btn').click();
+    await page.locator('#wizard-destination .wizard-next').click();
+    await page.locator('#word-input').fill('melon');
+    await page.locator('#word-input').press('Enter');
+    await page.locator('#build-btn').click();
+    await page.locator('#confirm-update-btn').click();
+    await expect(page.locator('#success-state')).toBeVisible();
+    await page.locator('#another-btn').click();
+    await expect(page.locator('#wizard-items')).toBeVisible();
+  }
+
+  test('saving from the header says where the file went, on any screen', async ({ page }) => {
+    await nativeFile(page, { open_pageset: OPENED,
+      save_pageset: { ok: true, path: 'C:\\Users\\Test\\home.edited.sps' } });
+    await editThenLeaveTheResult(page);
+    await page.locator('#header-save-btn').click();
+    await expect(page.locator('#save-result')).toBeVisible();
+    await expect(page.locator('#save-result')).toContainText('home.edited.sps');
+  });
+
+  test('a save that fails is just as visible', async ({ page }) => {
+    await nativeFile(page, { open_pageset: OPENED,
+      save_pageset: { ok: false, error: 'The folder is read-only.' } });
+    await editThenLeaveTheResult(page);
+    await page.locator('#header-save-btn').click();
+    await expect(page.locator('#save-result')).toBeVisible();
+    await expect(page.locator('#save-result')).toContainText('could not be saved. The folder is read-only.');
+  });
+
+  test('a file that is not a page set is called that, not a connection problem', async ({ page }) => {
+    await page.route('**/api/pageset', (route) => fulfillJson(route, {
+      ok: false, error: '“notes.txt” is not a TD Snap page set.' }, 400));
+    await openEditor(page);
+    await page.locator('#provider-file').click();
+    await expect(page.locator('#provider-file strong')).toHaveText('Exported file');
+    await page.locator('#file-input').setInputFiles({
+      name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') });
+    const box = page.locator('#connection-error');
+    await expect(box).toContainText('That file could not be opened.');
+    await expect(box).toContainText('is not a TD Snap page set');
+    await expect(box).not.toContainText('reach');
+    await expect(page.locator('#connection-help-btn')).toBeHidden();
+    await expect(page.locator('#connection-retry')).toHaveText('Choose a file');
+  });
+
+  test('an arrow-key move that cannot happen says why', async ({ page }) => {
+    await mockTD(page, { layout: defaultLayout('Eating', {
+      buttons: [{ slot: 1, label: 'pear', message: null, function: null, symbol: true,
+        editable: false, locked_reason: 'It opens another page.' }],
+      free_slots: [0, 2, 3, 4, 5], content_readable: true }) });
+    await existingItems(page);
+    await page.locator('#word-input').fill('melon');
+    await page.locator('#word-input').press('Enter');
+    const melon = page.locator('#preview .cell').filter({ hasText: 'melon' });
+    await melon.focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(page.locator('#chip-note')).toContainText('“pear” is in that space');
+    await expect(melon).toBeFocused();
+    await page.keyboard.press('ArrowUp');
+    await expect(page.locator('#chip-note')).toContainText('edge of the page');
+    await page.keyboard.press('ArrowDown');
+    await expect(page.locator('#chip-note')).toBeEmpty();
+  });
+
+  test('another app cannot be picked while one is being connected', async ({ page }) => {
+    let answer;
+    const held = new Promise((resolve) => { answer = resolve; });
+    await mockTD(page);
+    await page.route('**/api/tdsnap/status', async (route) => {
+      await held;
+      await fulfillJson(route, defaultStatus());
+    });
+    await openEditor(page);
+    await page.locator('#live-connect-btn').click();
+    await expect(page.locator('#provider-grid3')).toBeDisabled();
+    answer();
+    await expect(page.locator('#wizard-items')).toBeVisible();
+  });
+
+  test('a page being applied cannot also be queued', async ({ page }) => {
+    let answer;
+    const held = new Promise((resolve) => { answer = resolve; });
+    await mockTD(page);
+    await page.route('**/api/tdsnap/buttons', async (route) => {
+      await held;
+      await fulfillJson(route, { ok: false, error: 'TD Snap changed.', outcome: 'refused' }, 400);
+    });
+    await existingItems(page);
+    await page.locator('#word-input').fill('melon');
+    await page.locator('#word-input').press('Enter');
+    await page.locator('#build-btn').click();
+    await page.locator('#confirm-update-btn').click();
+    await expect(page.locator('#queue-add-btn')).toBeDisabled();
+    answer();
+    await expect(page.locator('#review-error')).toBeVisible();
+    await expect(page.locator('#queue-add-btn')).toBeEnabled();
+  });
+
+  test('what Undo and Open Board files do is said accurately', async ({ page }) => {
+    await mockSettings(page, { firstRun: true });
+    await mockTD(page);
+    await page.goto(BASE_URL);
+    await expect(page.locator('#step-welcome')).toContainText('You can undo your last change to a live page.');
+    await page.locator('#welcome-skip-btn').click();
+    await page.locator('#live-connect-btn').click();
+    await expect(page.locator('#boards-hint')).toContainText('.obf');
+  });
 });

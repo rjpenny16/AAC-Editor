@@ -3,15 +3,15 @@
 
 import { state } from "./state.js";
 import { $, setBusy, setActivity } from "./dom.js";
-import { configReady, api } from "./api.js";
+import { configReady, api, refreshToken } from "./api.js";
 import { wireRadioGroups } from "./a11y.js";
 import { renderWords } from "./chips.js";
 import {
-  checkLiveAgain, rememberFileSession, resumeFileSession, selectProvider,
+  checkLiveAgain, resumeFileSession, selectProvider,
 } from "./connect.js";
 import { renderPreview } from "./preview.js";
-import { hasUnsavedWork } from "./support.js";
-import { getPreferences } from "./settings.js";
+import { plannedWorkWarning } from "./support.js";
+import { getPreferences, settingsProblem } from "./settings.js";
 import { show } from "./wizard.js";
 import { startOnboarding } from "./onboarding.js";
 // Side-effect imports: these wire their own listeners and export nothing
@@ -34,13 +34,7 @@ $("live-lost-retry").addEventListener("click", checkLiveAgain);
 /* ---------- quit (browser mode) ---------- */
 
 $("quit-btn").addEventListener("click", async () => {
-  const warning = state.queue.length
-    ? `Quit AAC Editor? ${state.queue.length} page${state.queue.length === 1 ? "" : "s"} `
-      + "queued but not yet applied will be lost."
-    : hasUnsavedWork()
-      ? "Quit AAC Editor? The buttons you have planned but not yet added will be lost."
-      : "Quit AAC Editor?";
-  if (!window.confirm(warning)) return;
+  if (!window.confirm(`Quit AAC Editor? ${plannedWorkWarning()}`.trim())) return;
   setBusy($("quit-btn"), true, "Closing…");
   setActivity("Closing the local editor…");
   const quit = (force) => api("/api/quit", {
@@ -83,7 +77,22 @@ $("quit-btn").addEventListener("click", async () => {
 
 /* ---------- init ---------- */
 
+/* Say why the app has not started, on the screen that says it is starting. */
+function startProblem(heading, message) {
+  $("starting-heading").textContent = heading;
+  $("starting-problem").textContent = message;
+  $("starting-help").classList.add("now");
+  $("starting-heading").focus();
+}
+
 configReady.then(async () => {
+  // One missed answer while the app is still waking up is not a failure.
+  if (!state.apiToken && await refreshToken() === "failed") {
+    startProblem("AAC Editor could not start",
+      "The part of AAC Editor that does the work is not answering. Try again. If that does not "
+      + "help, close AAC Editor and open it again. Nothing on your pages has been changed.");
+    return;
+  }
   // In the native window the OS window close button quits the app;
   // in browser mode the Quit button is the only clean way to stop it.
   $("quit-btn").hidden = state.native;
@@ -92,6 +101,17 @@ configReady.then(async () => {
   // in when nothing in the URL asked for a specific app.
   const linkedProvider = new URLSearchParams(window.location.search).get("provider");
   const preferences = await getPreferences();
+  // Settings that could not be read are not the settings of somebody new, and
+  // an unfinished page may be waiting in them.
+  const unread = settingsProblem();
+  if (unread) {
+    startProblem("Your saved settings could not be opened", unread);
+    $("starting-continue").hidden = false;
+    await new Promise((resolve) => {
+      $("starting-continue").addEventListener("click", resolve, { once: true });
+    });
+  }
+  $("step-starting").hidden = true;
   if (!linkedProvider && preferences.provider) state.provider = preferences.provider;
   if (preferences.ollama_host) $("ai-host").value = preferences.ollama_host;
   if (preferences.ollama_model) {
@@ -115,7 +135,7 @@ configReady.then(async () => {
   show("load");
   // First run asks one question before anything else; a returning user goes
   // straight to connecting.
-  if (await startOnboarding({ linked: Boolean(linkedProvider) })) return;
+  if (await startOnboarding({ linked: Boolean(linkedProvider || unread) })) return;
   // A reload in the middle of an exported file picks the same edited copy
   // back up. An explicit link to another app means the user has moved on.
   if (!linkedProvider || linkedProvider === "file") await resumeFileSession();
@@ -169,6 +189,7 @@ $("restart-reload-btn").addEventListener("click", () => {
 /* ---------- edited copies a previous run left unsaved (REL-007, REL-021) ---------- */
 
 let recoverable = null;
+const discarded = new Set(); // never offered again, even while still being removed
 
 async function offerRecoverableCopy() {
   let sessions = [];
@@ -177,7 +198,7 @@ async function offerRecoverableCopy() {
   } catch {
     return;
   }
-  recoverable = sessions[0] || null;
+  recoverable = sessions.find((item) => !discarded.has(item.session_id)) || null;
   if (!recoverable) return;
   const when = new Date(recoverable.modified * 1000).toLocaleString();
   $("recover-banner-text").textContent =
@@ -187,9 +208,15 @@ async function offerRecoverableCopy() {
 
 $("recover-open-btn").addEventListener("click", async () => {
   if (!recoverable) return;
+  if (state.connected) {
+    // Opening it now would take the place of what is open.
+    $("recover-banner-text").textContent =
+      `Finish what you have open first. Then choose “${$("file-badge").textContent.split(" · ").pop()}” `
+      + `at the top, and open the copy of “${recoverable.filename}”.`;
+    return;
+  }
   $("recover-banner").hidden = true;
-  rememberFileSession(recoverable.session_id);
-  if (!(await resumeFileSession())) {
+  if (!(await resumeFileSession(recoverable.session_id))) {
     $("live-status").textContent =
       "That edited copy could not be opened. The original file is unchanged.";
   }
@@ -199,12 +226,14 @@ $("recover-discard-btn").addEventListener("click", async () => {
   if (!recoverable) return;
   if (!window.confirm(`Discard the unsaved edits to “${recoverable.filename}”? The original file is not affected.`)) return;
   $("recover-banner").hidden = true;
+  discarded.add(recoverable.session_id);
   try {
     await api(`/api/pageset/${encodeURIComponent(recoverable.session_id)}/close`, { method: "POST" });
   } catch {
     // Whatever is left is swept with other leftovers after a week.
   }
-  recoverable = null;
+  // There can be more than one; the next used to wait for another start.
+  await offerRecoverableCopy();
 });
 
 /* The native window refuses to close mid-edit and calls this to say why. */

@@ -29,8 +29,10 @@ import { state } from "./state.js";
 import { $, appendNamedList } from "./dom.js";
 import { countEdits, editSummary, emptyEdits } from "./edits.js";
 import { clearUndoHistory, renderWords } from "./chips.js";
-import { titleOf } from "./parents.js";
-import { show } from "./wizard.js";
+import { loadTargetLayout, setAsideEdits } from "./connect.js";
+import { renderParents, titleOf } from "./parents.js";
+import { hasComposition } from "./support.js";
+import { setOperation, show, showBuildError } from "./wizard.js";
 
 /* The server refuses more than this too; the browser says so first, while the
    user still has the page in front of them. */
@@ -91,6 +93,11 @@ function queueCurrentPage() {
       page: pending.parentTitle,
     }),
     labels: payload.items.map((item) => item.label),
+    // What it was built from, so an entry can be opened again and changed.
+    parentId: state.parentId,
+    words: state.words.map((word) => ({ ...word })),
+    edits: state.pageEdits,
+    note: "",
     counts: {
       added: payload.items.length,
       changed: payload.changes.length,
@@ -114,6 +121,54 @@ function clearQueue() {
   renderQueue();
 }
 
+/* After a run: pages that were applied leave the queue, and the rest stay with
+   the reason. A page the reply does not mention was not applied as far as
+   anybody knows, so it stays too. */
+function keepUnapplied(results) {
+  const byPage = new Map(results.map((result) => [result.page.toLocaleLowerCase(), result]));
+  state.queue = state.queue.filter((queued) => {
+    const result = byPage.get(queued.page.toLocaleLowerCase());
+    if (result && result.status === "applied") return false;
+    queued.note = result ? (result.error || OUTCOME_TEXT[result.status] || "") : "";
+    return true;
+  });
+  renderQueue();
+}
+
+/* Take a queued page back out and open it for changes. A page that was refused
+   because it had moved on since its review can only go anywhere by being
+   reviewed again, and this is how. */
+async function reopenQueued(page) {
+  const queued = state.queue.find((entry) => entry.page === page);
+  if (!queued) return;
+  if (hasComposition()) {
+    $("chip-note").textContent =
+      `Finish or remove the buttons and changes you have open before changing “${page}”.`;
+    return;
+  }
+  if (state.heldEdits[queued.parentId] && countEdits(queued.edits)) {
+    $("chip-note").textContent =
+      `You have planned newer changes for “${page}”. Open that page to finish or remove `
+      + "them, or apply the queue first.";
+    return;
+  }
+  removeFromQueue(page);
+  setAsideEdits();
+  setOperation("existing");
+  state.applied = false;
+  state.parentId = queued.parentId;
+  state.words = queued.words;
+  if (countEdits(queued.edits)) state.heldEdits[queued.parentId] = queued.edits;
+  renderParents("");
+  try {
+    await loadTargetLayout(titleOf(queued.parentId));
+  } catch (error) {
+    // The words are in the box and the changes wait for the page to be read.
+    showBuildError("Couldn’t load the selected page.", [error.message]);
+  }
+  renderWords();
+}
+
 function removeFromQueue(page) {
   const folded = String(page || "").toLocaleLowerCase();
   state.queue = state.queue.filter(
@@ -135,14 +190,20 @@ function renderQueue() {
     const name = document.createElement("strong");
     name.textContent = queued.page;
     const detail = document.createElement("span");
-    detail.textContent = queued.summary;
+    detail.textContent = queued.note ? `${queued.summary}. ${queued.note}` : queued.summary;
+    const change = document.createElement("button");
+    change.type = "button";
+    change.className = "btn btn-ghost btn-compact";
+    change.textContent = "Change";
+    change.setAttribute("aria-label", `Change what is queued for ${queued.page}`);
+    change.addEventListener("click", () => { void reopenQueued(queued.page); });
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "btn btn-ghost btn-compact";
     remove.textContent = "Remove";
     remove.setAttribute("aria-label", `Remove ${queued.page} from the queue`);
     remove.addEventListener("click", () => removeFromQueue(queued.page));
-    row.append(name, detail, remove);
+    row.append(name, detail, change, remove);
     list.append(row);
   });
   $("queue-review-btn").textContent =
@@ -332,6 +393,6 @@ $("queue-review-btn").addEventListener("click", () => {
 });
 
 export {
-  MAX_QUEUED_PAGES, batchable, clearQueue, prepareBatchReview, queueCurrentPage,
+  MAX_QUEUED_PAGES, batchable, clearQueue, keepUnapplied, prepareBatchReview, queueCurrentPage,
   removeFromQueue, renderBatchOutcome, renderQueue, syncQueueControls,
 };

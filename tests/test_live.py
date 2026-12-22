@@ -481,16 +481,37 @@ def test_live_add_button_requires_requested_spoken_message_field(monkeypatch):
     monkeypatch.setattr(live, "_walk", lambda *_args: [(textbox, 10)])
     monkeypatch.setattr(live, "_find", find)
     monkeypatch.setattr(live, "_expand_editor", lambda _window: None)
-    monkeypatch.setattr(
-        live, "_undo_if_needed", lambda _window: state.update(undone=True)
-    )
+    monkeypatch.setattr(live, "_activate", lambda _control: state.update(undone=True))
+    live._reset_writes()
 
     with pytest.raises(PagesetError, match="spoken-message field"):
         live._add_button(
             Auto(), object(), live.Cell(50, 60, 40, 30), "hello", "speak this"
         )
 
-    assert state["undone"] is True
+    # Putting the button back is the rollback's job, which checks the page
+    # afterwards. The helper leaves the write counted and presses nothing.
+    assert state["undone"] is False
+    assert live._writes() == 1
+
+
+@pytest.mark.parametrize("label, message, extra", [
+    (None, "speak this", 0), ("hey", "speak this", 1), ("hey", None, 0),
+])
+def test_a_change_counts_one_write_for_each_thing_it_changes(monkeypatch, label, message, extra):
+    """The caller counts the change itself. Counting a message-only change twice
+    let a rollback press Undo once too often, into the person's earlier work."""
+    box = SimpleNamespace(value="")
+    monkeypatch.setattr(live, "_select_button", lambda *_args: SimpleNamespace(value="hello"))
+    monkeypatch.setattr(live, "_filled_label_field", lambda *_args: object())
+    monkeypatch.setattr(live, "_expand_editor", lambda _window: None)
+    monkeypatch.setattr(live, "_collapse_editor", lambda _window: None)
+    monkeypatch.setattr(live, "_find", lambda *_args, **_kwargs: box)
+    monkeypatch.setattr(live, "_set_value", lambda control, value: setattr(control, "value", value))
+    monkeypatch.setattr(live, "_value", lambda control: control.value)
+    live._reset_writes()
+    live._change_button(object(), object(), object(), "hello", label, message)
+    assert live._writes() == extra
 
 
 def test_live_click_coordinates_scale_from_client_origin(monkeypatch):
@@ -2680,6 +2701,9 @@ def test_rel003_a_failure_leaving_edit_mode_never_replaces_the_real_error(monkey
 
     monkeypatch.setattr(live, "_add_button", add)
     monkeypatch.setattr(live, "_restore_page_state", rollback)
+    editing = []
+    monkeypatch.setattr(live, "_enter_edit_mode", editing.append)
+    monkeypatch.setattr(live, "_in_edit_mode", lambda _window: bool(editing))
     monkeypatch.setattr(live, "_exit_edit_mode", stuck)
 
     with pytest.raises(PagesetError) as caught:
@@ -2689,7 +2713,7 @@ def test_rel003_a_failure_leaving_edit_mode_never_replaces_the_real_error(monkey
     assert error.outcome == "partial"
     assert "did not save the 'apple' button" in str(error)
     assert "could not verify restoration" in str(error)
-    assert "still in edit mode" in str(error)
+    assert "still be in edit mode" in str(error)
     assert error.still_in_edit_mode is True
     assert live._batch_stop(error) is True
 
@@ -2876,7 +2900,8 @@ def test_rel016_new_page_verification_accepts_a_button_named_by_its_message(monk
     only. A button with a spoken message is named by that message until TD
     Snap writes its database, so a correct new page was rolled back. Both
     entry points now share _verify_final_layout."""
-    monkeypatch.setattr(live, "_page_group", lambda _w: object())
+    monkeypatch.setattr(
+        live, "_page_group", lambda _w: SimpleNamespace(GetChildren=lambda: []))
     monkeypatch.setattr(live, "_grid", lambda _g: live.Grid((10,), (20,), 8, 8))
     monkeypatch.setattr(live, "_page_layout", lambda *_a: [
         {"slot": 0, "label": "I would like more please"}, {"slot": 1, "label": "juice"},

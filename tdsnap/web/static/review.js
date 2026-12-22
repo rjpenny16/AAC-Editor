@@ -17,7 +17,7 @@ import {
 } from "./edits.js";
 import { parentFilter, renderParents, titleOf } from "./parents.js";
 import { placementSlots, renderPreview } from "./preview.js";
-import { clearQueue, syncQueueControls } from "./queue.js";
+import { keepUnapplied, syncQueueControls } from "./queue.js";
 import { renderBatchResult, renderResult } from "./result.js";
 import { failureHeading, failureLines } from "./outcomes.js";
 import { FUNCTIONS } from "./state.js";
@@ -267,6 +267,7 @@ function prepareUndoReview() {
   };
   state.pendingEdit = Object.freeze({
     kind: "undo",
+    fromResult: state.wizardStep === "result",
     operation: "existing",
     path: state.provider === "grid3" ? "/api/grid3/undo" : "/api/tdsnap/undo",
     payload: Object.freeze({}),
@@ -401,8 +402,13 @@ buildForm.addEventListener("submit", (event) => {
 
 $("review-back-btn").addEventListener("click", () => {
   if (state.applyInFlight) return;
+  const fromResult = state.pendingEdit?.fromResult;
   state.pendingEdit = null;
-  show("items");
+  // An undo opened from the result screen follows an edit that is finished
+  // with. Its words are not the start of the next one, so this leaves the way
+  // “Add more buttons” does.
+  if (fromResult) $("another-btn").click();
+  else show("items");
 });
 
 /* While an edit is being applied, the controls that leave this screen are
@@ -410,7 +416,7 @@ $("review-back-btn").addEventListener("click", () => {
    or start over with TD Snap mid-edit (H-14). */
 function setApplyInFlight(running) {
   state.applyInFlight = running;
-  ["review-back-btn", "file-badge", "reset-btn"].forEach((id) => {
+  ["review-back-btn", "file-badge", "reset-btn", "queue-add-btn"].forEach((id) => {
     const control = $(id);
     if (control) control.disabled = running;
   });
@@ -482,6 +488,13 @@ $("confirm-update-btn").addEventListener("click", async () => {
       },
       body: JSON.stringify(pending.payload),
     }, 0);
+    // Only this screen's own edit carries what is planned in the Build step. An
+    // undo, a batch, or an import leaves that work exactly as unfinished as it
+    // was, so it is not marked as applied and is still there afterwards.
+    if (!pending.kind) {
+      state.applied = true;
+      state.pageEdits = emptyEdits();
+    }
     // A batch is several edits; counting it as one would understate the
     // session, and a batch that applied nothing must not count as one either.
     state.edits = data.edits
@@ -498,7 +511,7 @@ $("confirm-update-btn").addEventListener("click", async () => {
     }
     // Grid 3 is left showing whichever grid the edit ended on — the new grid
     // after creating one — and that grid is the only page the app can offer.
-    if (state.provider === "grid3") {
+    if (state.provider === "grid3" && !(undoing && state.operation === "new")) {
       try {
         await followGrid3Page();
       } catch {
@@ -508,11 +521,10 @@ $("confirm-update-btn").addEventListener("click", async () => {
     // A batch reports per page rather than as one edit, so it renders its own
     // outcome list and then finishes through the ordinary result screen.
     if (batching) {
-      // Every queued page has now been reported on — applied, refused, failed,
-      // or explicitly not attempted — so nothing is left waiting silently.
-      clearQueue();
+      // What was applied is done with. A page that was refused, failed, or never
+      // tried is still reviewed work held nowhere else, so it stays queued.
+      keepUnapplied(data.results || []);
       // The page still open may well have been one of the pages just written.
-      state.pageEdits = emptyEdits();
       try {
         await loadTargetLayout(titleOf(state.parentId));
       } catch {
@@ -523,12 +535,11 @@ $("confirm-update-btn").addEventListener("click", async () => {
       show("result");
       return;
     }
-    // An undo has just rewritten the page it was reviewed against, so the
-    // pending edits and the layout behind them are both stale.
+    // An undo has just rewritten the page it was reviewed against, so the layout
+    // is stale. Reading it again also drops any planned change it overtook.
     if (undoing) {
-      state.pageEdits = emptyEdits();
       try {
-        await loadTargetLayout(pending.displayTitle);
+        await loadTargetLayout(state.applied ? pending.displayTitle : titleOf(state.parentId));
       } catch {
         // The undo is already verified; the next poll or reconnect re-reads it.
       }
@@ -550,7 +561,13 @@ $("confirm-update-btn").addEventListener("click", async () => {
         Object.assign(error, {
           outcome: result.outcome, code: result.code, op: result.op,
         });
-        if (result.succeeded) {
+        if (result.succeeded && batching && result.outcome !== "verified") {
+          // One outcome stands for the whole run here, and the worst of its
+          // pages says nothing about the ones that went in before it.
+          error.outcome = "unknown";
+          error.message = "The answer from AAC Editor was lost, and some of the queued "
+            + "pages may have been changed. Check each of them.";
+        } else if (result.succeeded) {
           error.message = "The answer from AAC Editor was lost, but the edit itself "
             + "finished. Check the page to see it.";
         }

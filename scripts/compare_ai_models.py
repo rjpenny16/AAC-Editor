@@ -129,7 +129,7 @@ def main():
     os.environ["LOCALAPPDATA" if os.name == "nt" else "XDG_DATA_HOME"] = str(cache)
     for name in ("TDSNAP_MODEL_URL", "TDSNAP_MODEL_FILE", "TDSNAP_MODEL_SIZE", "TDSNAP_MODEL_SHA256"):
         os.environ.pop(name, None)
-    from tdsnap.web import grounding, localai, prompts
+    from tdsnap.web import engine_process, grounding, localai, prompts
     from tests import ai_eval
 
     candidates = {
@@ -188,15 +188,16 @@ def main():
     watcher.start()
     try:
         started = time.perf_counter()
+        # In this process, not the app's child process: the point here is to
+        # measure the model's own memory and time.
+        from llama_cpp import Llama
+        error = localai._validation_error(choice.key)
+        if error:
+            raise RuntimeError(error)
+        options = engine_process.llama_options(localai.model_path(choice.key))
         if args.threads:
-            from llama_cpp import Llama
-            error = localai._validation_error(choice.key)
-            if error:
-                raise RuntimeError(error)
-            localai._llm = Llama(model_path=localai.model_path(choice.key), n_ctx=8192,
-                                 n_threads=args.threads, n_threads_batch=args.threads, verbose=False)
-            localai._llm_path = localai.model_path(choice.key)
-        llm = localai._load_llm(choice.key)
+            options.update(n_threads=args.threads, n_threads_batch=args.threads)
+        llm = Llama(**options)
         report["n_threads"] = llm.n_threads
         report["n_threads_batch"] = llm.n_threads_batch
         report["load_seconds"] = round(time.perf_counter() - started, 3)
@@ -219,17 +220,31 @@ def main():
             llm.chat_handler = formatter.to_chat_handler()
             report["chat_format"] = "embedded template, enable_thinking=False"
 
-        original = llm.create_chat_completion
         captured = {}
         current_seed = args.seed
 
-        def completion(**kwargs):
-            result = original(**kwargs, seed=current_seed)
-            captured.clear()
-            captured.update(result)
-            return result
+        class MeasuredEngine:
+            """Answers in place of the app's engine process, keeping the figures."""
 
-        llm.create_chat_completion = completion
+            loaded_path = localai.model_path(choice.key)
+
+            def has_loaded(self, path):
+                return path == self.loaded_path
+
+            def complete(self, request, _seconds):
+                result = llm.create_chat_completion(
+                    messages=request["messages"],
+                    response_format={"type": "json_object", "schema": request["schema"]},
+                    max_tokens=request["max_tokens"], temperature=request["temperature"],
+                    seed=current_seed,
+                )
+                captured.clear()
+                captured.update(result)
+                chosen = result["choices"][0]
+                return engine_process.Answer(
+                    chosen["message"].get("content") or "", chosen["finish_reason"] == "stop")
+
+        localai._ENGINE = MeasuredEngine()
         cases = ai_eval.load_cases() + extra_cases()
         if args.case:
             cases = [case for case in cases if case["id"] in args.case]

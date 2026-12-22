@@ -492,16 +492,20 @@ class _Writer:
             self.set_content(node, _blank_content(keep))
 
     def change(self, name, position, label, message) -> None:
-        node = self.cells(name)[position]
-        content = node.find("Content")
-        caption = content.find("./CaptionAndImage/Caption")
-        if caption is None:
-            holder = content.find("CaptionAndImage")
-            if holder is None:
-                holder = ET.SubElement(content, "CaptionAndImage")
-            caption = ET.SubElement(holder, "Caption")
-        caption.clear()
-        caption.extend(list(_rich("Caption", label)))
+        """Rewrite the label, the spoken text, or both. ``None`` leaves that one
+        exactly as it is, with the symbols and formatting Grid 3 keeps in it."""
+        content = self.cells(name)[position].find("Content")
+        if label is not None:
+            caption = content.find("./CaptionAndImage/Caption")
+            if caption is None:
+                holder = content.find("CaptionAndImage")
+                if holder is None:
+                    holder = ET.SubElement(content, "CaptionAndImage")
+                caption = ET.SubElement(holder, "Caption")
+            caption.clear()
+            caption.extend(list(_rich("Caption", label)))
+        if message is None:
+            return
         for command in content.findall("./Commands/Command"):
             if command.get("ID") != "Action.InsertText":
                 continue
@@ -511,13 +515,24 @@ class _Writer:
                     parameter.set("Key", "text")
                     parameter.extend(list(_rich("Parameter", message, trailing_space=True)))
 
-    def move(self, name, source, destination) -> None:
+    def move_all(self, name, moves: dict) -> None:
+        """Move every ``{source: destination}`` at once, so cells can trade
+        places: each is picked up before any is put down.
+
+        A cell nothing lands on takes the look of the square its content (or
+        the last content in its chain) moved into, as a single move always did.
+        """
         cells = self.cells(name)
-        moving = cells[source]
-        target_style = self.style_of(cells.get(destination))
-        content = copy.deepcopy(moving.find("Content"))
-        self.set_content(self.cell(name, destination), content)
-        self.set_content(moving, _blank_content(target_style))
+        held = {source: copy.deepcopy(cells[source].find("Content")) for source in moves}
+        styles = {target: self.style_of(cells.get(target)) for target in moves.values()}
+        landed = set(moves.values())
+        for source, target in moves.items():
+            self.set_content(self.cell(name, target), held[source])
+            if source not in landed:
+                end = target
+                while end in moves:
+                    end = moves[end]
+                self.set_content(cells[source], _blank_content(styles[end]))
 
     # -- new grids -----------------------------------------------------------
 
@@ -910,18 +925,24 @@ def edit_grid(source_path: str, dest: str, number: int, items=(), changes=(), re
         for slot in removals:
             writer.blank(name, _position(grid, slot))
             expect[_position(grid, slot)] = ("blank",)
-        for move in moves:
-            source_position = _position(grid, move["slot"])
-            target = _position(grid, move["to"])
-            writer.move(name, source_position, target)
-            expect.setdefault(source_position, ("blank",))
+        routes = {_position(grid, move["slot"]): _position(grid, move["to"]) for move in moves}
+        writer.move_all(name, routes)
+        expect.update({source_position: ("blank",) for source_position in routes})
+        for source_position, target in routes.items():
             was = grid.cell_at(*source_position)
             expect[target] = ("moved", was, was.label, was.message or was.label)
         for change in changes:
             was = grid.cell_at(*_position(grid, change["slot"]))
             position = _position(grid, moved.get(change["slot"], change["slot"]))
             label, message = _spoken_after_change(was, change)
-            writer.change(name, position, label, message)
+            # Spoken text of its own is left alone; a cell that speaks its label
+            # has to follow the new one.
+            separate = was.message not in (None, was.label)
+            writer.change(
+                name, position,
+                label if label != was.label else None,
+                None if "message" not in change and separate else message,
+            )
             if position in expect and expect[position][0] == "moved":
                 expect[position] = ("moved", was, label, message)
             else:

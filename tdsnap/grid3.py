@@ -26,6 +26,7 @@ from .builder import _normalize_items
 from .errors import PagesetError
 from .live import desktop_unlocked as _desktop_unlocked
 from .live import focus_window as _focus_window
+from .moves import move_order
 from .web import oplog
 
 GRID3_EXE = os.path.join(
@@ -897,7 +898,7 @@ def inspect_page() -> dict:
         # label and message are known before an edit touches it.
         "content_readable": True,
         "fingerprint": _fingerprint(active),
-        "undo": last_edit(),
+        "undo": last_edit(_fingerprint(active)),
     }
 
 
@@ -1191,22 +1192,47 @@ def _rollback_saved(auto, restored, maximum: int) -> None:
         )
 
 
-def _failed_grid3_edit(auto, exc, restored, undo_steps, rollback_attempted):
+class _Steps:
+    """How many steps an edit has made in Grid 3, for its rollback.
+
+    ``done`` counts the ones known to have landed. ``tried`` also counts the
+    one under way: when that one fails, whether it landed is not known, and it
+    must not be reported as "nothing was changed".
+    """
+
+    def __init__(self):
+        self.done = self.tried = 0
+
+    def begin(self) -> None:
+        self.tried = self.done + 1
+
+    def land(self, count: int = 1) -> None:
+        self.done += count
+        self.tried = self.done
+
+
+def _failed_grid3_edit(auto, exc, restored, undo_steps, rollback_attempted, tried=None):
     """The single error a failed Grid 3 edit raises, with its outcome (B1, B7).
 
     Shared by edit_page and create_linked_grid, which used to carry two copies
     of this block (the pattern behind REL-015). Grid 3 is always handed back
     to the viewer, and a failure to do that never replaces the error.
+
+    *tried* is *undo_steps* plus a step that may have landed before it failed.
+    It only ever bounds the unsaved restore, which stops by itself once the
+    grid is clean; a saved rollback presses Undo for the certain steps alone.
     """
+    tried = undo_steps if tried is None else tried
     outcome = errors.outcome_of(exc)
     try:
         if rollback_attempted:
             pass  # one attempt only; its own error is *exc*
-        elif not undo_steps:
+        elif not tried:
             outcome = errors.REFUSED
         elif restored():
-            _restore_unsaved(auto, undo_steps)
-            outcome = errors.ROLLED_BACK
+            landed = bool(undo_steps) or _dirty(auto)
+            _restore_unsaved(auto, tried)
+            outcome = errors.ROLLED_BACK if landed else errors.REFUSED
         else:
             _rollback_saved(auto, restored, undo_steps)
             outcome = errors.ROLLED_BACK
@@ -1222,6 +1248,15 @@ def _failed_grid3_edit(auto, exc, restored, undo_steps, rollback_attempted):
     finally:
         with contextlib.suppress(Exception):
             _leave_edit_mode(auto)
+    if outcome == errors.REFUSED and tried:
+        # Text still in an open editor does not mark the grid as edited, and
+        # leaving Edit Mode can keep it. So "unchanged" is read, not assumed.
+        try:
+            unchanged = not _dirty(auto) and restored()
+        except Exception:
+            unchanged = False
+        if not unchanged:
+            outcome = errors.UNKNOWN
     if isinstance(exc, PagesetError):
         exc.outcome = outcome
         exc.page_touched = outcome != errors.REFUSED
@@ -1331,7 +1366,7 @@ def _label_cell(auto, editor, label: str) -> None:
     _send(auto, "{Enter}")
 
 
-def _set_message(auto, editor, message: str, label: str) -> None:
+def _set_message(auto, editor, message: str, label: str) -> int:
     """Make the selected Write cell speak *message*, deterministically.
 
     The sidebar's "Same as cell label" switch is an unnamed toggle. While it
@@ -1339,6 +1374,10 @@ def _set_message(auto, editor, message: str, label: str) -> None:
     spoken text *onto the label*, so it is never switched on here. Grid 3
     stores no flag for it — a cell speaks its label when the two texts
     match — so the text is always written out explicitly instead.
+
+    Returns how many steps it added to Grid 3's Undo: none when the cell
+    already spoke its label. A saved rollback presses Undo exactly as often as
+    the edit counted, so a step that did nothing would undo somebody's own work.
     """
     # The sidebar is rebuilt after a label edit, so controls are waited for.
     pattern = _wait_for(
@@ -1349,7 +1388,7 @@ def _set_message(auto, editor, message: str, label: str) -> None:
     )
     if pattern.ToggleState == 1:
         if message == label:
-            return
+            return 0
         pattern.Toggle()
     field = _wait_for(
         lambda: _find_id(editor, "CommandParameterEditor") or _find_id(editor, "userControl"),
@@ -1358,7 +1397,7 @@ def _set_message(auto, editor, message: str, label: str) -> None:
     setter = getattr(field, "GetValuePattern", lambda: None)()
     if setter:
         setter.SetValue(message)
-        return
+        return 1
     # A text Grid 3 has already symbolised shows as a symbol strip that takes
     # typing but has no value pattern.
     field.SetFocus()
@@ -1369,6 +1408,7 @@ def _set_message(auto, editor, message: str, label: str) -> None:
     _send(auto, "{Ctrl}a", wait=0.05)
     _send_text(auto, message)
     _send(auto, "{Tab}", wait=0.4)
+    return 1
 
 
 def _spoken_after_change(was: Grid3Cell, change: dict) -> tuple[str, str]:
@@ -1450,24 +1490,27 @@ def _create_cell(auto, editor, kind: str):
     return dialog
 
 
-def _write_cell(auto, editor, item: dict) -> tuple[int, int]:
-    """Turn the selected blank into a Write cell; returns (undo steps, symbols)."""
+def _write_cell(auto, editor, item: dict, steps: _Steps) -> int:
+    """Turn the selected blank into a Write cell; returns how many symbols it got."""
+    steps.begin()
     _create_cell(auto, editor, "Write")
     _wait_for(
         lambda: _dialog(auto, "Create Cell") is None and _find_named(editor, "Write"),
         "Grid 3 did not expose the new Write command.",
     )
-    steps = 1
+    steps.land()
+    steps.begin()
     _label_cell(auto, editor, item["label"])
-    steps += 1
+    steps.land()
     if item["message"] and item["message"] != item["label"]:
-        _set_message(auto, editor, item["message"], item["label"])
-        steps += 1
-    symbols = 0
-    if item.get("symbol", True) and _try_symbol(auto, editor, item["label"]):
-        symbols = 1
-        steps += 1
-    return steps, symbols
+        steps.begin()
+        steps.land(_set_message(auto, editor, item["message"], item["label"]))
+    if not item.get("symbol", True):
+        return 0
+    steps.begin()
+    found = int(_try_symbol(auto, editor, item["label"]))
+    steps.land(found)
+    return found
 
 
 def _dialog(auto, title: str):
@@ -1524,14 +1567,14 @@ def probe_accessibility() -> dict:
     try:
         live = _live_cells(editor, _positions(grid), editing=True)
         _select_cell(editor, (blank.x, blank.y))
+        undo_steps += 1  # counted first: a step that fails may still have landed
         _create_cell(auto, editor, "Write")
-        undo_steps += 1
         _wait_for(
             lambda: _dialog(auto, "Create Cell") is None and _find_named(editor, "Write"),
             "Grid 3 did not expose the provisional Write command.",
         )
-        _label_cell(auto, editor, probe_label)
         undo_steps += 1
+        _label_cell(auto, editor, probe_label)
         _wait_for(
             lambda: _dirty(auto),
             "Grid 3 did not report the provisional compatibility edit.",
@@ -1618,6 +1661,19 @@ def _blank_cell(grid: Grid3Grid, slot, what: str) -> Grid3Cell:
 _LAST_EDIT: dict | None = None
 
 
+def _inverse_change(change: dict, old: Grid3Cell, slot: int) -> dict:
+    inverse = {"slot": slot, "label": old.label}
+    # Spoken text the edit never touched is still there with its symbols. It is
+    # written back only when the edit replaced it, or when the new label matches
+    # it, because the cell then counts as one that speaks its own label.
+    if ("message" in change or old.message in (None, old.label)
+            or change.get("label") == old.message):
+        # "" is a request ("speak the label again") and is how the original
+        # message is restored when there wasn't one.
+        inverse["message"] = old.message if old.message != old.label else ""
+    return inverse
+
+
 def _remember(active: ActiveGrid3, before: Grid3Grid, after: Grid3Grid,
               plan: dict, fingerprint: str) -> None:
     """Keep the inverse of an applied edit so it can be undone through edit_page.
@@ -1634,11 +1690,9 @@ def _remember(active: ActiveGrid3, before: Grid3Grid, after: Grid3Grid,
             for slot in plan["removals"]
         ],
         "changes": [
-            {"slot": moved.get(change["slot"], change["slot"]),
-             "label": (old := before.cell_for_slot(change["slot"])).label,
-             # "" is a request — "speak the label again" — and is how the
-             # original message is restored when there wasn't one.
-             "message": old.message if old.message != old.label else ""}
+            _inverse_change(
+                change, before.cell_for_slot(change["slot"]),
+                moved.get(change["slot"], change["slot"]))
             for change in plan["changes"]
         ],
         "removals": [item["slot"] for item in plan["items"]],
@@ -1685,9 +1739,13 @@ def forget_last_edit() -> None:
     _LAST_EDIT = None
 
 
-def last_edit():
-    """What an undo would do right now, or ``None`` when there is nothing to undo."""
-    if _LAST_EDIT is None:
+def last_edit(fingerprint: str | None = None):
+    """What an undo would do right now, or ``None`` when there is nothing to undo.
+
+    With the open grid's *fingerprint*, also ``None`` when the undo would be
+    refused: another grid is open, or this one has changed since.
+    """
+    if _LAST_EDIT is None or fingerprint not in (None, _LAST_EDIT["fingerprint"]):
         return None
     return copy.deepcopy({key: _LAST_EDIT[key] for key in ("page", "grid", "restores", "warnings")})
 
@@ -1774,12 +1832,25 @@ def edit_page(items=(), changes=(), removals=(), moves=(), fingerprint=None,
     if len(set(planned)) != len(planned):
         raise PagesetError("The reviewed Grid 3 vocabulary contains duplicate labels.")
 
+    # Pasting onto a cell replaces it, so cells that trade places go through an
+    # empty one, in an order worked out before anything is touched.
+    capacity = grid.cols * grid.rows
+    occupied = {
+        slot for slot in range(capacity)
+        if (cell := grid.cell_for_slot(slot)) is None or not cell.safe_blank
+    } - set(removals)
+    move_steps = move_order(
+        [{**move, "label": grid.cell_for_slot(move["slot"]).label} for move in moves],
+        occupied, capacity,
+    )
+    passed_through = {to for _source, to, _label in move_steps} - set(destinations)
+
     baseline = _semantic(grid)
     positions = _positions(grid)
     _live_cells(window, positions)
     backup = _take_backup(active.path)
     editor = _enter_edit_mode(auto, window, active)
-    undo_steps = 0
+    steps = _Steps()
     symbols = 0
     rollback_verified = False
     restored = lambda: _semantic(_fresh_grid(active)) == baseline  # noqa: E731
@@ -1787,38 +1858,50 @@ def edit_page(items=(), changes=(), removals=(), moves=(), fingerprint=None,
         _live_cells(editor, positions, editing=True)  # every reviewed cell must be exposed
         for slot in removals:
             _select_cell(editor, _at(grid, slot))
+            steps.begin()
             _activate(_ribbon_button(editor, "Delete"))
-            undo_steps += 1
-        for move in moves:
-            _select_cell(editor, _at(grid, move["slot"]))
+            steps.land()
+        for source, to, _label in move_steps:
+            _select_cell(editor, _at(grid, source))
             _activate(_ribbon_button(editor, "Copy"))
-            _select_cell(editor, _at(grid, move["to"]))
+            _select_cell(editor, _at(grid, to))
+            steps.begin()
             _activate(_ribbon_button(editor, "Paste"))
-            _select_cell(editor, _at(grid, move["slot"]))
+            steps.land()
+            _select_cell(editor, _at(grid, source))
+            steps.begin()
             _activate(_ribbon_button(editor, "Delete"))
-            undo_steps += 2
+            steps.land()
         for change in changes:
             # A change to a cell that is also moving names where it was
             # reviewed; by now that cell sits in its new square.
             _select_cell(editor, _at(grid, moved.get(change["slot"], change["slot"])))
-            label, message = _spoken_after_change(grid.cell_for_slot(change["slot"]), change)
-            if "label" in change:
+            was = grid.cell_for_slot(change["slot"])
+            label, message = _spoken_after_change(was, change)
+            if label != was.label:
+                steps.begin()
                 _label_cell(auto, editor, label)
-                undo_steps += 1
-            _set_message(auto, editor, message, label)
-            undo_steps += 1
+                steps.land()
+            # Separate spoken text stays as it is, with the symbols Grid 3 keeps
+            # in it. A cell that speaks its own label has to follow the new one.
+            follows_label = was.message in (None, was.label) and label != was.label
+            if follows_label or message != (was.message or was.label):
+                steps.begin()
+                steps.land(_set_message(auto, editor, message, label))
         for item in normalized:
             _select_cell(editor, _at(grid, item["slot"]))
-            steps, found = _write_cell(auto, editor, item)
-            undo_steps += steps
-            symbols += found
+            symbols += _write_cell(auto, editor, item, steps)
         _save(auto)
         updated = _wait_for(
             lambda: (fresh if _semantic(fresh := _fresh_grid(active)) != baseline else None),
             "Grid 3 did not save the requested cells.", timeout=12,
         )
         after = _semantic(updated)
-        touched = {_at(grid, slot) for slot in set(removals) | changed | set(moved) | set(destinations)}
+        filled = set(destinations)
+        touched = {
+            _at(grid, slot)
+            for slot in set(removals) | changed | set(moved) | filled | passed_through
+        }
         problems = []
         if after["grid"] != baseline["grid"]:
             problems.append("the grid's layout changed")
@@ -1827,16 +1910,17 @@ def edit_page(items=(), changes=(), removals=(), moves=(), fingerprint=None,
             for position, value in baseline["cells"].items()
             if position not in touched and after["cells"].get(position) != value
         )
-        for slot in removals:
-            fresh = updated.cell_for_slot(slot)
-            if fresh is None or not fresh.safe_blank:
-                problems.append(f"cell {_at(grid, slot)} is not empty after its removal")
+        # A freed cell is empty unless this edit put something else in it, which
+        # is checked below as that something else.
+        for slots, reason in ((removals, "its removal"), (moved, "its move"),
+                              (passed_through, "the swap")):
+            for slot in sorted(set(slots) - filled):
+                fresh = updated.cell_for_slot(slot)
+                if fresh is None or not fresh.safe_blank:
+                    problems.append(f"cell {_at(grid, slot)} is not empty after {reason}")
         for move in moves:
             was = grid.cell_for_slot(move["slot"])
             fresh = updated.cell_for_slot(move["to"])
-            gone = updated.cell_for_slot(move["slot"])
-            if gone is None or not gone.safe_blank:
-                problems.append(f"cell {_at(grid, move['slot'])} is not empty after its move")
             if fresh is None or not (
                 fresh.commands == was.commands and fresh.image == was.image
                 and fresh.style == was.style and (move["slot"] in changed or (
@@ -1866,7 +1950,7 @@ def edit_page(items=(), changes=(), removals=(), moves=(), fingerprint=None,
         if problems:
             rollback_verified = True
             try:
-                _rollback_saved(auto, restored, undo_steps)
+                _rollback_saved(auto, restored, steps.done)
             except PagesetError as rollback_error:
                 raise PagesetError(
                     "Grid 3 did not save what was reviewed: " + "; ".join(problems)
@@ -1880,7 +1964,8 @@ def edit_page(items=(), changes=(), removals=(), moves=(), fingerprint=None,
                 code="VERIFY_MISMATCH", outcome=errors.ROLLED_BACK, page_touched=True,
             )
     except Exception as exc:
-        failure = _failed_grid3_edit(auto, exc, restored, undo_steps, rollback_verified)
+        failure = _failed_grid3_edit(
+            auto, exc, restored, steps.done, rollback_verified, steps.tried)
         if failure is exc:
             raise
         raise failure from exc
@@ -1987,7 +2072,7 @@ def add_topic_page(title, items, link_slot=None, fingerprint=None) -> dict:
     _live_cells(window, positions)
     backup = _take_backup(active.path)
     editor = _enter_edit_mode(auto, window, active)
-    undo_steps = 0
+    steps = _Steps()
     symbols = 0
     rollback_verified = False
 
@@ -2016,10 +2101,11 @@ def add_topic_page(title, items, link_slot=None, fingerprint=None) -> dict:
         if setter is None:
             raise PagesetError("Grid 3's new grid name field did not accept a value.")
         setter.SetValue(title)
+        steps.begin()
         _activate(_wait_for(
             lambda: _find_id(dialog, "OKButton", 6), "Grid 3's OK control was not accessible."
         ))
-        undo_steps += 1
+        steps.land()
         _wait_for(
             lambda: _dialog(auto, "Create Cell") is None and _dirty(auto),
             "Grid 3 did not create the linked grid.",
@@ -2040,9 +2126,7 @@ def add_topic_page(title, items, link_slot=None, fingerprint=None) -> dict:
         _live_cells(editor, new_positions - {(0, 0)}, editing=True)  # every blank exposed
         for item in normalized:
             _select_cell(editor, _at(grid, item["slot"]))
-            steps, found = _write_cell(auto, editor, item)
-            undo_steps += steps
-            symbols += found
+            symbols += _write_cell(auto, editor, item, steps)
         _save(auto)
         created = _wait_for(
             lambda: _fresh_grid(active, title), "Grid 3 did not save the new grid.", timeout=12,
@@ -2083,7 +2167,7 @@ def add_topic_page(title, items, link_slot=None, fingerprint=None) -> dict:
         if problems:
             rollback_verified = True
             try:
-                _rollback_saved(auto, restored, undo_steps)
+                _rollback_saved(auto, restored, steps.done)
             except PagesetError as rollback_error:
                 raise PagesetError(
                     "Grid 3 did not save what was reviewed: " + "; ".join(problems)
@@ -2097,7 +2181,8 @@ def add_topic_page(title, items, link_slot=None, fingerprint=None) -> dict:
                 code="VERIFY_MISMATCH", outcome=errors.ROLLED_BACK, page_touched=True,
             )
     except Exception as exc:
-        failure = _failed_grid3_edit(auto, exc, restored, undo_steps, rollback_verified)
+        failure = _failed_grid3_edit(
+            auto, exc, restored, steps.done, rollback_verified, steps.tried)
         if failure is exc:
             raise
         raise failure from exc

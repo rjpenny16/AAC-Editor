@@ -128,6 +128,7 @@ async function renderTemplateList() {
       remove.textContent = "Delete";
       remove.setAttribute("aria-label", `Delete template ${template.name}`);
       remove.addEventListener("click", async () => {
+        if (!window.confirm(`Delete the template “${template.name}”? This can’t be undone.`)) return;
         if (!await deleteTemplate(template.name)) {
           setHint(`“${template.name}” could not be deleted on this computer.`, true);
           return;

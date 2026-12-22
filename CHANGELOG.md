@@ -11,6 +11,60 @@ file starts tracking changes in detail from 2.2.0 onward.
 
 ## [Unreleased]
 
+### Dependable edits, suggestions and saving (test build 2.4.0rc1)
+
+Tested against simulated TD Snap and Grid 3, and as an installed app on
+Windows. Live editing still needs the real-device check in
+`docs/reliability/TEST-BUILD-CHECK-2.4.0.md` before 2.4.0.
+
+**Suggestions**
+
+- The suggestion engine runs in its own process. If it fails, the editor stays
+  open and says so. Before, it could close the app and lose work.
+- `launch.bat` and `launch.sh` install the same engine version as the installer.
+  Some newer versions only run on processors with AVX-512, which most laptops
+  do not have.
+- A request that takes too long, or is replaced by a newer one, is stopped.
+  It used to keep running and hold up the next one.
+
+**Live edits**
+
+- TD Snap: Undo is only pressed after a difference has been read. An unreadable
+  page is reported, not undone.
+- TD Snap: a correct label change is no longer undone because the button still
+  reads out its old name for a moment.
+- TD Snap: hidden buttons with repeated labels no longer block every edit on a
+  page. Their spaces stay reserved.
+- Grid 3 and `.gridset`: cells can trade places.
+- Exported pages with no `SyncData` row, which are normal, can be edited.
+- Grid 3: a cell that was only half written when an edit failed is taken back.
+  It used to stay, with the message that nothing was changed.
+- TD Snap: changing only what a button says counts as one step, so putting it
+  back can no longer reach into earlier work.
+- If the answer to a queued run is lost, the app says pages may have changed.
+
+**Nothing planned is lost**
+
+- Pages a stopped run did not apply stay queued with the reason, and can be
+  changed.
+- Changes planned on one page wait for it while another is open, and survive a
+  failed read, an undo, or a board import.
+- Changing a queued page no longer replaces newer changes planned for it, and
+  going back from an undo no longer leaves new work unprotected.
+- A resumed draft goes back to its own page, or to the new page it was for.
+- An open edited copy is kept for a week. A download counts as saved only once
+  the whole file has been sent.
+- Closing the window during an edit no longer freezes the app, and closing with
+  unsaved work asks first. So do Clear all and deleting a template.
+
+**Clearer**
+
+- The app says it is starting, and offers Try again if it cannot. It used to
+  stay blank, for good if one file did not load.
+- Save results show on every screen, a file that is not a page set is called
+  that, and a move that cannot happen says why.
+- The desktop file picker offers `.gridset` files.
+
 ### Reliability recovery (docs/reliability, roadmap phases A to E)
 
 Not a release yet: the gate in `docs/reliability/07-RELEASE-READINESS-CHECKLIST.md`

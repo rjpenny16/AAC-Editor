@@ -203,12 +203,28 @@ $("diagnostic-mode-toggle").addEventListener("change", async () => {
   }
 });
 
+/* What pressing Clear costs, before it costs it. An edited copy that was never
+   saved is somebody's work, so each one is named. */
+async function clearWarning() {
+  const lines = ["Clear your settings, templates, and any unfinished page? This can’t be undone."];
+  const { sessions } = await api("/api/pageset/recoverable", { background: true });
+  if (sessions.length) {
+    const names = sessions.map((item) => `“${item.filename}”`).join(", ");
+    lines.push(`Edited cop${sessions.length === 1 ? "y" : "ies"} you never saved will be deleted `
+      + `too: ${names}.`);
+  }
+  return lines.join(" ");
+}
+
 $("settings-clear-btn").addEventListener("click", async () => {
   const button = $("settings-clear-btn");
   const status = $("settings-panel-status");
   button.disabled = true;
   try {
+    if (!window.confirm(await clearWarning())) return;
     const result = await clearAll();
+    // The copy that banner offered has just been deleted.
+    $("recover-banner").hidden = true;
     await syncDraftAutosave();
     await renderPanel();
     status.textContent = clearedMessage(result);

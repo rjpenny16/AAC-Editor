@@ -26,23 +26,52 @@ const MAX_RECENT_ERRORS = 5;
    state.words survives a successful edit — it is only cleared when the user
    starts another one — so state.applied, not emptiness, is what says the work
    is safely in the page set. */
+/* Buttons and edits being planned right now that have not been applied. */
+function hasComposition() {
+  return !state.applied && Boolean(state.words.length || countEdits(state.pageEdits));
+}
+
+/* Everything planned that lives only in this window: what is being composed,
+   what waits on a page that is not open, and what is queued. */
+function hasPlannedWork() {
+  return Boolean(state.queue.length || Object.keys(state.heldEdits).length
+    || hasComposition() || (!state.applied && state.pendingEdit));
+}
+
+function plannedWorkWarning() {
+  if (state.queue.length) {
+    return `${state.queue.length} page${state.queue.length === 1 ? "" : "s"} `
+      + "queued but not yet applied will be lost.";
+  }
+  return hasPlannedWork()
+    ? "The buttons and changes you have planned but not yet added will be lost."
+    : "";
+}
+
+/* The native window asks this before it closes. An unsaved edited copy is kept
+   and offered at the next start, so that is said rather than called a loss. */
+window.aacMayClose = () => {
+  const lines = [
+    plannedWorkWarning(),
+    state.mode === "file" && state.fileUnsaved
+      ? `The edited copy of ${state.filename} has not been saved. It will be kept for a week `
+        + "and offered the next time AAC Editor starts."
+      : "",
+  ].filter(Boolean);
+  return !lines.length || window.confirm(`Close AAC Editor? ${lines.join(" ")}`);
+};
+
 /* Pending changes, moves, and removals count as unsaved work too. They are
    never autosaved — each is pinned to one page's reviewed fingerprint, and
    offering them back on a later launch would mean replaying them against a page
    that may have moved on — so the leave-warning is the only thing standing
    between the user and losing them. */
 function hasUnsavedWork() {
-  // A queued page is reviewed work held only in this tab, and it counts
-  // whatever else has already been applied this session — unlike the chip box,
-  // which an applied edit legitimately empties.
   if (state.applyInFlight) return true;
-  if (state.queue.length) return true;
   // An edited exported copy that was never saved is the whole result of the
   // session, and nothing else has a copy of it.
   if (state.mode === "file" && state.fileUnsaved) return true;
-  return !state.applied && Boolean(
-    state.words.length || state.pendingEdit || countEdits(state.pageEdits)
-  );
+  return hasPlannedWork();
 }
 
 window.addEventListener("beforeunload", (event) => {
@@ -157,4 +186,6 @@ async function refreshDiagnosticIndicator(known) {
 
 refreshDiagnosticIndicator();
 
-export { hasUnsavedWork, recordError, refreshDiagnosticIndicator };
+export {
+  hasComposition, hasUnsavedWork, plannedWorkWarning, recordError, refreshDiagnosticIndicator,
+};

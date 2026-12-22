@@ -29,14 +29,15 @@ if errorlevel 1 (
 )
 
 REM Suggestions need the AI extra (llama-cpp-python), which the installed app
-REM bundles. Install a prebuilt copy if one exists for this Python; never
-REM compile. If none installs, the suggestions panel says that AI is not
+REM bundles. Install the same version, prebuilt, if there is one for this
+REM Python; never compile. Other versions are replaced: some only run on newer
+REM processors. If none installs, the suggestions panel says that AI is not
 REM included when started this way, and everything else works as usual.
-python -c "import llama_cpp" >nul 2>&1
+python packaging/check_ai_engine.py >nul 2>&1
 if errorlevel 1 (
     echo Installing the suggestion engine (optional^)...
-    python -m pip install ".[ai]" --only-binary llama-cpp-python --prefer-binary --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu >nul 2>&1
-    python -c "import llama_cpp" >nul 2>&1
+    python -m pip install ".[ai]" --constraint packaging/release-constraints.txt --only-binary llama-cpp-python --prefer-binary --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu >nul 2>&1
+    python packaging/check_ai_engine.py >nul 2>&1
     if errorlevel 1 (
         echo Suggestions are not included when AAC Editor is started this way.
         echo Use the installed app for suggestions. Everything else works.

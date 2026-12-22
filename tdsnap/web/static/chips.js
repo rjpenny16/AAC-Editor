@@ -606,14 +606,21 @@ function existingLabels() {
 }
 
 $("chip-editor-form").addEventListener("submit", (event) => {
-  if (!event.submitter || event.submitter.value !== "save") return;
-  const input = $("edit-label");
-  const label = input.value.trim();
-  input.setCustomValidity(labelTaken(label) ? "Each button needs a unique label." : "");
-  if (!label || !input.checkValidity()) {
-    event.preventDefault();
-    input.reportValidity();
+  if (!event.submitter) return;
+  event.preventDefault();
+  if (event.submitter.value === "save") {
+    const input = $("edit-label");
+    const label = input.value.trim();
+    input.setCustomValidity(labelTaken(label) ? "Each button needs a unique label." : "");
+    if (!label || !input.checkValidity()) {
+      input.reportValidity();
+      return;
+    }
   }
+  // The browser reports a closed dialog a moment later. A word added in that
+  // moment was checked against the labels from before this edit.
+  chipDialog.close(event.submitter.value);
+  finishEditing();
 });
 
 function closeExistingEditor(action) {
@@ -632,7 +639,13 @@ function closeExistingEditor(action) {
   state.pendingEdit = null;
 }
 
+/* Escape and the suggestion controls close the dialog without the form. After
+   the form there is nothing left to do here, unless the next one is open. */
 chipDialog.addEventListener("close", () => {
+  if (!chipDialog.open) finishEditing();
+});
+
+function finishEditing() {
   const action = chipDialog.returnValue;
   if (editingExisting()) {
     closeExistingEditor(action);
@@ -674,7 +687,7 @@ chipDialog.addEventListener("close", () => {
   }
   editingIndex = null;
   renderWords();
-});
+}
 
 export {
   autoFormatTopicRows, clearUndoHistory, editingWordIndex, firstAvailableSlot,

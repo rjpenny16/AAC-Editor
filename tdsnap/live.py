@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from . import colors, errors, pageset, selectors, templates, uia
 from .builder import MAX_LABEL_LENGTH, MAX_MESSAGE_LENGTH, _normalize_items
 from .errors import PagesetError
+from .moves import move_order as _move_order
 from .sqliteuri import sqlite_ro_uri
 from .web import oplog
 
@@ -419,11 +420,11 @@ def _pageset_matches_visible_page(path, page, labels):
         return False
 
 
-def _active_pageset_path(visible_page=None, visible_labels=()):
-    """Return the page-set database selected in TD Snap's user settings."""
+def _pageset_candidates():
+    """The page set each TD Snap user on this computer has selected."""
     local = os.environ.get("LOCALAPPDATA")
     if not local:
-        return None
+        return []
     settings_files = glob.glob(os.path.join(
         local, "Packages", "TobiiDynavox.Snap_*", "LocalState",
         "Users", "*", "Settings.ssf",
@@ -447,9 +448,12 @@ def _active_pageset_path(visible_page=None, visible_labels=()):
         except (OSError, sqlite3.Error) as exc:
             _db_fallback(exc)
             continue
-    candidates = list(dict.fromkeys(
-        os.path.realpath(path) for path in candidates
-    ))
+    return list(dict.fromkeys(os.path.realpath(path) for path in candidates))
+
+
+def _active_pageset_path(visible_page=None, visible_labels=()):
+    """Return the page-set database selected in TD Snap's user settings."""
+    candidates = _pageset_candidates()
     if len(candidates) == 1:
         return candidates[0]
     if not visible_page:
@@ -459,6 +463,23 @@ def _active_pageset_path(visible_page=None, visible_labels=()):
         if _pageset_matches_visible_page(path, visible_page, visible_labels)
     ]
     return matches[0] if len(matches) == 1 else None
+
+
+def _possible_pageset_paths(page, visible_labels=()):
+    """Every page set the open page could belong to.
+
+    Two TD Snap users often start from the same page set, so their pages can
+    look the same and the open one cannot always be told apart. Whatever has
+    to be left alone in any of them is then left alone.
+    """
+    path = _active_pageset_path(page, visible_labels)
+    if path:
+        return [path]
+    candidates = _pageset_candidates()
+    return [
+        candidate for candidate in candidates
+        if _pageset_matches_visible_page(candidate, page, visible_labels)
+    ] or candidates
 
 
 def _active_pageset_pages(visible_page=None, visible_labels=()):
@@ -639,27 +660,26 @@ def _logical_bounds(group):
 def _stored_empty_grid(group):
     """Infer clickable cell centers for a new page with no UIA buttons yet."""
     title = (getattr(group, "Name", "") or "").strip()
-    # A page with no buttons yet names nothing that could tell two page sets
-    # apart; the title is all there is, and one page set is the common case.
-    pageset_path = _active_pageset_path(title)
-    if not pageset_path or not title:
+    if not title:
         return None
+    dimensions = set()
     try:
-        with closing(sqlite3.connect(
-            sqlite_ro_uri(pageset_path), uri=True, timeout=1
-        )) as connection:
-            settings = connection.execute(
-                """
-                SELECT COALESCE(p.GridDimension, pl.PageLayoutSetting)
-                FROM Page p JOIN PageLayout pl ON pl.PageId = p.Id
-                WHERE p.Title = ?
-                """,
-                (title,),
-            ).fetchall()
-        dimensions = {
-            tuple(int(value) for value in setting.split(",")[:2])
-            for setting, in settings if setting
-        }
+        for pageset_path in _possible_pageset_paths(title, _visible_names(group)):
+            with closing(sqlite3.connect(
+                sqlite_ro_uri(pageset_path), uri=True, timeout=1
+            )) as connection:
+                settings = connection.execute(
+                    """
+                    SELECT COALESCE(p.GridDimension, pl.PageLayoutSetting)
+                    FROM Page p JOIN PageLayout pl ON pl.PageId = p.Id
+                    WHERE p.Title = ?
+                    """,
+                    (title,),
+                ).fetchall()
+            dimensions.update(
+                tuple(int(value) for value in setting.split(",")[:2])
+                for setting, in settings if setting
+            )
     except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
         _db_fallback(exc)
         return None
@@ -843,14 +863,16 @@ def _page_layout(group, grid):
             "label": label,
         })
     occupied = {button["slot"] for button in buttons}
-    for hidden in _hidden_page_buttons(getattr(group, "Name", ""), grid):
+    for hidden in _hidden_page_buttons(
+        getattr(group, "Name", ""), grid, _visible_names(group)
+    ):
         if hidden["slot"] not in occupied:
             buttons.append(hidden)
             occupied.add(hidden["slot"])
     return sorted(buttons, key=lambda item: item["slot"])
 
 
-def _hidden_page_buttons(page, grid):
+def _hidden_page_buttons(page, grid, visible_names=()):
     """Reserve stored hidden cells, which TD Snap omits outside edit mode.
 
     Same-size layouts can differ with toolbar settings. Reserve their union:
@@ -858,9 +880,14 @@ def _hidden_page_buttons(page, grid):
     """
     if not page:
         return []
-    path = _active_pageset_path(page)
-    if not path:
-        return []
+    hidden = {}
+    for path in _possible_pageset_paths(page, visible_names):
+        for button in _hidden_buttons_in(path, page, grid):
+            hidden.setdefault(button["slot"], button)
+    return list(hidden.values())
+
+
+def _hidden_buttons_in(path, page, grid):
     cols, rows = len(grid.xs), len(grid.ys)
     try:
         with closing(sqlite3.connect(sqlite_ro_uri(path), uri=True, timeout=2)) as conn:
@@ -1284,7 +1311,8 @@ def _open_page_button(window, button, page_name):
 
 
 def _navigate_to_parent(window, parent):
-    _exit_edit_mode(window)
+    """Open *parent*. Callers check first that TD Snap is not in edit mode:
+    pressing Done here would commit somebody's half-finished edit for them."""
     current = _page_name(window)
     if current.casefold() == parent.casefold():
         return parent
@@ -1366,15 +1394,6 @@ def _note_write(kind: str) -> None:
 
 def _writes() -> int:
     return _WRITES
-
-
-def _undo_if_needed(window):
-    global _WRITES
-    undo = _find(window, automation_id=selectors.UNDO_BUTTON, control_type="ButtonControl")
-    if undo and undo.IsEnabled:
-        _activate(undo)
-        oplog.note_undo()
-        _WRITES = max(0, _WRITES - 1)
 
 
 # ---------------------------------------------------------------------------
@@ -1478,9 +1497,9 @@ def _click_empty_icon(auto, window, cell, x_offset, y_offset, expected_text):
             timeout=2,
         )
     except PagesetError as exc:
-        if _fingerprint(_page_group(window)) != before:
-            _undo_if_needed(window)
-        else:
+        # If the click did change the page, the caller's rollback puts it back
+        # and checks the result. An Undo from here was checked by nobody.
+        if _fingerprint(_page_group(window)) == before:
             _require_foreground(window)
             auto.SendKeys("{Esc}", waitTime=0.1)
         raise PagesetError(
@@ -1640,25 +1659,25 @@ def _verify_page_state(window, expected=(), removed=(), untouched=None):
 def _content_restored(window, content):
     """True when every touched cell holds the content it held before the edit.
 
-    A read that fails part-way counts as "not restored yet" rather than
-    propagating: mid-rollback TD Snap is repainting, and letting a transient
-    read error out of here would replace the caller's specific "inspect the
-    page before making another edit" with whichever control happened to be
-    missing at that instant.
+    False means a difference was read. Not being able to read is raised
+    instead: checking a cell opens its editor, which fails when another window
+    comes to the front, and treating that as "not restored yet" pressed Undo
+    into the person's own earlier work.
     """
     if not content:
         return True
-    try:
-        by_slot = _named_slots(window)
-        for slot, prior in content.items():
-            control = by_slot.get(slot)
-            if not _has_label(window, control, prior["label"]):
-                return False
-            found, value = _spoken_message(window, control)
-            if not found or (value or None) != prior["message"]:
-                return False
-    except PagesetError:
-        return False
+    by_slot = _named_slots(window)
+    for slot, prior in content.items():
+        control = by_slot.get(slot)
+        if not _has_label(window, control, prior["label"]):
+            return False
+        found, value = _spoken_message(window, control)
+        if not found:
+            raise PagesetError(
+                f"TD Snap did not show the spoken message of {prior['label']!r}."
+            )
+        if (value or None) != prior["message"]:
+            return False
     return True
 
 
@@ -1670,10 +1689,11 @@ def _restore_page_state(window, baseline, content=None, maximum=0):
     maps a slot to the ``{label, message}`` it held before the edit and is
     read back through TD Snap's own editor rather than the page-set file, so
     a restoration is confirmed against what TD Snap is showing right now.
+    Returns how many times Undo was pressed.
     """
     _enter_edit_mode(window)
 
-    def restored():
+    def read():
         _collapse_editor(window)
         return (
             _fingerprint(_page_group(window)) == baseline
@@ -1681,8 +1701,22 @@ def _restore_page_state(window, baseline, content=None, maximum=0):
         )
 
     # Never more Undo presses than this edit wrote (see "Counting what an edit
-    # wrote"). A read that fails outright is not caught here: the caller
-    # stops and reports the page state as unknown rather than pressing on.
+    # wrote"), and never one that was not decided by a difference somebody
+    # read. A page that is only repainting is given one more chance.
+    def restored():
+        try:
+            return read()
+        except PagesetError:
+            time.sleep(SETTLE_SECONDS)
+        try:
+            return read()
+        except PagesetError as exc:
+            raise PagesetError(
+                "AAC Editor could not read the page while putting it back, so it "
+                "stopped. Check this page in TD Snap before doing anything else.",
+                code=errors.code_of(exc), outcome=errors.UNKNOWN, page_touched=True,
+            ) from exc
+
     def confirmed():
         # "Restored" is trusted only if it still holds after a repaint.
         if not restored():
@@ -1703,13 +1737,14 @@ def _restore_page_state(window, baseline, content=None, maximum=0):
         oplog.note_undo()
         _settle_after_undo(window, before)
     else:
-        return
+        return presses
     if not confirmed():
         raise PagesetError(
             "TD Snap could not verify restoration of the reviewed page. "
             "Inspect the page before making another edit.",
             code="ROLLBACK_INCOMPLETE", outcome=errors.PARTIAL, page_touched=True,
         )
+    return presses
 
 
 def _settle_after_undo(window, before) -> None:
@@ -1731,18 +1766,21 @@ def _settle_after_undo(window, before) -> None:
 
 def _restore_page_fingerprint(window, baseline, maximum):
     """Undo an additive edit, where prior shape is the whole of prior state."""
-    _restore_page_state(window, baseline, None, maximum)
+    return _restore_page_state(window, baseline, None, maximum)
 
 
 def _rollback_new_page(auto, window, parent, parent_baseline, page_baseline, maximum):
-    """Restore both a provisional child page and its parent link."""
+    """Restore both a provisional child page and its parent link.
+
+    *maximum* covers the two together: it is what the whole edit wrote.
+    """
     with suppress(AttributeError, OSError):
         _require_foreground(window)
         auto.SendKeys("{Esc}", waitTime=0.05)
     current = _page_name(window)
     if current.casefold() != parent.casefold():
         if page_baseline is not None:
-            _restore_page_fingerprint(window, page_baseline, maximum)
+            maximum -= _restore_page_fingerprint(window, page_baseline, maximum)
         _exit_edit_mode(window)
         back = _find(window, automation_id=selectors.BACK_BUTTON, control_type="ButtonControl")
         if back is None:
@@ -1757,6 +1795,50 @@ def _rollback_new_page(auto, window, parent, parent_baseline, page_baseline, max
             timeout=10,
         )
     _restore_page_fingerprint(window, parent_baseline, maximum)
+
+
+def _finish_page_link(window, title, parent):
+    """Give the parent's link a symbol and open the new page again.
+
+    Returns ``(symbol_source, warning)``. The page and its buttons are already
+    verified, so nothing here is a reason to take them back.
+    """
+    symbol = None
+    try:
+        back = _find(window, automation_id=selectors.BACK_BUTTON, control_type="ButtonControl")
+        if back is None:
+            raise PagesetError("TD Snap's Back button was unavailable.")
+        _activate(back)
+        _wait_for(
+            lambda: _page_name(window).casefold() == parent.casefold(),
+            "TD Snap did not return to the parent page.",
+        )
+
+        def link():
+            found = _find(_page_group(window), name=title, control_type="ButtonControl")
+            if found is None:
+                raise PagesetError("The new page's link was not visible.")
+            return found
+
+        link()
+        try:
+            _enter_edit_mode(window)
+            _activate(link())
+            _expand_editor(window)
+            symbol = _choose_symbol(window, title)
+        except PagesetError:
+            oplog.fallback("EXTRA_SKIPPED")
+        finally:
+            _exit_edit_mode(window)
+        _open_page_button(window, link(), title)
+    except Exception:
+        warning = PagesetError(
+            f"The page {title!r} was created and checked, but AAC Editor could not open "
+            f"it again from {parent!r}. Check the link on that page in TD Snap."
+        )
+        _leave_edit_mode_after(window, warning)
+        return symbol, str(warning)
+    return symbol, None
 
 
 def _create_page_link(auto, window, title, cell):
@@ -2010,10 +2092,12 @@ def _change_button(auto, window, cell, current, label=None, message=None):
     """Rewrite the label and/or spoken message of one existing button.
 
     ``label``/``message`` of ``None`` mean "leave this as it is"; an empty
-    message means "go back to speaking the label".
+    message means "go back to speaking the label". The caller has counted one
+    write; only a message on top of a new label is a second.
     """
     field = _select_button(auto, window, cell, current)
-    if label and label != current:
+    renamed = bool(label) and label != current
+    if renamed:
         _set_value(field, label)
         _wait_for(
             lambda: _filled_label_field(window, label),
@@ -2026,7 +2110,8 @@ def _change_button(auto, window, cell, current, label=None, message=None):
     message_box = _find(window, automation_id=selectors.MESSAGE_BOX, control_type="EditControl")
     if message_box is None:
         raise PagesetError(f"TD Snap did not expose the spoken-message field for {name!r}.")
-    _note_write("change")
+    if renamed:
+        _note_write("change")
     _set_value(message_box, message)
     _wait_for(
         lambda: (_value(message_box) or "") == message,
@@ -2131,64 +2216,6 @@ def _remove_button(auto, window, cell, label, message=None):
 # built out of the empty-cell primitive instead (see ``_move_order``).
 
 
-def _move_order(moves, occupied, capacity):
-    """Sequence the drags that realise *moves* without ever dropping onto a
-    button.
-
-    *moves* is ``[{slot, to, label}]``, *occupied* the slots holding a button
-    when the moves are about to run (after removals), and *capacity* the number
-    of cells on the page. Returns ``[(from_slot, to_slot, label)]`` in
-    execution order — the label travels with the drag because it is what the
-    drag verifies itself against, and a parked button is dragged twice under
-    the same label.
-
-    A straight move into an empty cell is one drag. Two buttons trading places
-    have no empty cell between them, so one of them is parked in a spare cell
-    first and collected afterwards — three drags, each of them the one move
-    TD Snap is known to perform. That needs a spare cell, and a page with none
-    says so rather than attempting a drop this module cannot predict.
-    """
-    pending = {move["slot"]: (move["to"], move["label"]) for move in moves}
-    filled = set(occupied)
-    steps = []
-    while pending:
-        ready = sorted(
-            source for source, (target, _) in pending.items() if target not in filled
-        )
-        if ready:
-            for source in ready:
-                target, label = pending.pop(source)
-                steps.append((source, target, label))
-                filled.discard(source)
-                filled.add(target)
-            continue
-        # Every remaining move wants a cell that is still occupied, so what is
-        # left is one or more closed cycles (A→B→A, or longer). Park the first
-        # button of one cycle in a spare cell, which frees the cell the rest of
-        # that cycle is waiting on.
-        waiting = {target for target, _ in pending.values()}
-        spare = next(
-            (
-                slot for slot in range(capacity)
-                if slot not in filled and slot not in waiting
-            ),
-            None,
-        )
-        if spare is None:
-            raise PagesetError(
-                "This page has no empty cell to move a button through, so its "
-                "buttons can't trade places. Free one cell on the page, or move "
-                "the buttons one at a time."
-            )
-        source = min(pending)
-        target, label = pending.pop(source)
-        steps.append((source, spare, label))
-        filled.discard(source)
-        filled.add(spare)
-        pending[spare] = (target, label)
-    return steps
-
-
 def _moved_into(window, slot, label, vacated):
     """True once *label* is the button in *slot* and *vacated* no longer holds it."""
     by_slot = _named_slots(window)
@@ -2221,7 +2248,6 @@ def _move_button(auto, window, grid, source_slot, target_slot, label):
 
 def _add_button(auto, window, cell, label, message=None,
                 border_color=None, use_symbol=False, symbol_query=None):
-    before = _fingerprint(_page_group(window))
     x, y = _physical_point(
         window,
         cell.x + cell.width * float(os.environ.get("TDSNAP_ADD_ICON_X", "0")),
@@ -2229,64 +2255,57 @@ def _add_button(auto, window, cell, label, message=None,
     )
     _require_foreground(window)
     auto.Click(x, y, waitTime=0.2)
-    opened = False
-    try:
-        # An empty label field appearing — not a change in the button
-        # fingerprint — is the signal the cell is ready. Clicking a blank
-        # placeholder button on a template page opens the editor without adding
-        # a button, so the old fingerprint check wrongly reported failure and
-        # left the cell blank.
-        textbox = _wait_for(
-            lambda: _empty_label_field(window),
-            "TD Snap did not open a button in the empty cell.",
-            timeout=6,
+    # An empty label field appearing — not a change in the button
+    # fingerprint — is the signal the cell is ready. Clicking a blank
+    # placeholder button on a template page opens the editor without adding
+    # a button, so the old fingerprint check wrongly reported failure and
+    # left the cell blank.
+    textbox = _wait_for(
+        lambda: _empty_label_field(window),
+        "TD Snap did not open a button in the empty cell.",
+        timeout=6,
+    )
+    _note_write("add")
+    _set_value(textbox, label)
+    _wait_for(
+        lambda: _find(_page_group(window), name=label, control_type="ButtonControl"),
+        f"TD Snap did not save the {label!r} button.",
+    )
+    symbol_source = None
+    border_applied = border_color is None
+    if message:
+        _expand_editor(window)
+        message_box = _find(
+            window, automation_id=selectors.MESSAGE_BOX, control_type="EditControl"
         )
-        opened = True
+        if message_box is None:
+            raise PagesetError(
+                f"TD Snap did not expose the spoken-message field for {label!r}."
+            )
         _note_write("add")
-        _set_value(textbox, label)
+        _set_value(message_box, message)
         _wait_for(
-            lambda: _find(_page_group(window), name=label, control_type="ButtonControl"),
-            f"TD Snap did not save the {label!r} button.",
+            lambda: _value(message_box) == message,
+            f"TD Snap did not save the spoken message for {label!r}.",
         )
-        symbol_source = None
-        border_applied = border_color is None
-        if message:
+    if border_color is not None or use_symbol:
+        try:
             _expand_editor(window)
-            message_box = _find(
-                window, automation_id=selectors.MESSAGE_BOX, control_type="EditControl"
-            )
-            if message_box is None:
-                raise PagesetError(
-                    f"TD Snap did not expose the spoken-message field for {label!r}."
-                )
-            _note_write("add")
-            _set_value(message_box, message)
-            _wait_for(
-                lambda: _value(message_box) == message,
-                f"TD Snap did not save the spoken message for {label!r}.",
-            )
-        if border_color is not None or use_symbol:
-            try:
-                _expand_editor(window)
-                if use_symbol:
-                    _note_write("symbol")
-                    symbol_source = _choose_symbol(window, symbol_query or label)
-                if border_color is not None:
-                    _note_write("border")
-                border_applied = _apply_border(window, border_color)
-            except PagesetError:
-                # Symbols and borders are extras: the edit goes on without
-                # them and reports them unverified (verified_with_gaps).
-                oplog.fallback("EXTRA_SKIPPED")
-        return {
-            "symbol": symbol_source is not None,
-            "symbol_source": symbol_source,
-            "border": border_applied,
-        }
-    except PagesetError:
-        if opened or _fingerprint(_page_group(window)) != before:
-            _undo_if_needed(window)
-        raise
+            if use_symbol:
+                _note_write("symbol")
+                symbol_source = _choose_symbol(window, symbol_query or label)
+            if border_color is not None:
+                _note_write("border")
+            border_applied = _apply_border(window, border_color)
+        except PagesetError:
+            # Symbols and borders are extras: the edit goes on without
+            # them and reports them unverified (verified_with_gaps).
+            oplog.fallback("EXTRA_SKIPPED")
+    return {
+        "symbol": symbol_source is not None,
+        "symbol_source": symbol_source,
+        "border": border_applied,
+    }
 
 
 _PACKAGE_VERSION = re.compile(r"TobiiDynavox\.Snap_(\d+(?:\.\d+){1,3})_", re.IGNORECASE)
@@ -2386,6 +2405,7 @@ def inspect_page(page=None):
     window = _window(auto)
     requested = str(page or "").strip()
     if requested and _page_name(window).casefold() != requested.casefold():
+        _require_clean_state(window)
         _navigate_to_parent(window, requested)
     group = _page_group(window)
     grid = _grid(group)
@@ -2606,6 +2626,21 @@ def _verify_final_layout(window, expected, emptied=()):
         if (final_slots.get(item["slot"]) or "").strip().casefold() not in accepted[item["slot"]]
     ]
     if missing:
+        # The page set on disk may still tie a button's phrase to its old
+        # label, which made a correct rename look wrong. Its label was checked
+        # in TD Snap's editor before Done; here the phrase TD Snap publishes
+        # right now is enough.
+        published = {
+            _control_slot(final_grid, control): (control.Name or "").strip().casefold()
+            for control in final_group.GetChildren()
+            if control.ControlTypeName == "ButtonControl"
+        }
+        missing = [
+            item["label"] for item in expected
+            if item["label"] in missing
+            and published.get(item["slot"], "") not in accepted[item["slot"]]
+        ]
+    if missing:
         raise PagesetError(
             "TD Snap did not verify the edited button(s) in their reviewed cells: "
             + ", ".join(missing),
@@ -2682,19 +2717,29 @@ def _failed_edit(exc: BaseException, restore, window=None) -> PagesetError:
 
 
 def _leave_edit_mode_after(window, failure: PagesetError) -> None:
-    """Press Done after a failure without ever replacing *failure* (L10).
+    """Leave edit mode after a failure, without ever replacing *failure* (L10).
 
-    If TD Snap will not leave edit mode, the failure's outcome stands and the
-    message says so, so the person knows to press Done themselves.
+    Done is pressed only when the page is known to be as it was. On a page
+    nobody can vouch for it would commit what is on screen, and TD Snap's own
+    Undo is the person's best way back, so edit mode is left open for them. If
+    TD Snap will not leave edit mode, the message says that too.
     """
+    unsure = getattr(failure, "outcome", None) in (errors.PARTIAL, errors.UNKNOWN)
     try:
-        _exit_edit_mode(window)
-    except Exception:
-        failure.still_in_edit_mode = True
-        failure.args = (
-            f"{failure.args[0] if failure.args else ''} TD Snap is still in edit mode: "
-            "press Done in TD Snap and check the page.".strip(),
-        )
+        if not unsure:
+            _exit_edit_mode(window)
+            return
+        if not _in_edit_mode(window):
+            return
+    except Exception:  # noqa: S110 - reported below, never in place of *failure*
+        pass
+    failure.still_in_edit_mode = True
+    advice = (
+        "TD Snap may still be in edit mode: check the page, use Undo there if you need it, "
+        "then press Done." if unsure else
+        "TD Snap is still in edit mode: press Done in TD Snap and check the page."
+    )
+    failure.args = (f"{failure.args[0] if failure.args else ''} {advice}".strip(),)
 
 
 def _classified(function):
@@ -2785,6 +2830,9 @@ def apply_page_edits(page, items=(), changes=(), removals=(), moves=(),
     grid = _grid(group)
     existing = _page_layout(group, grid)
     by_slot = {button["slot"]: button["label"] for button in existing}
+    # Reserved cells, not vocabulary: a hidden button may have no label at all
+    # (it is then listed as "Hidden button"), or belong to another layout.
+    hidden = {button["slot"] for button in existing if button.get("hidden")}
     prior = _prior_content(
         requested, changes, removals, moves, by_slot, _known_content,
         _visible_names(group),
@@ -2817,7 +2865,8 @@ def apply_page_edits(page, items=(), changes=(), removals=(), moves=(),
     # absent on purpose: they carry a label from one cell to another without
     # ever creating or retiring one.
     remaining = {
-        slot: label for slot, label in by_slot.items() if slot not in removals
+        slot: label for slot, label in by_slot.items()
+        if slot not in removals and slot not in hidden
     }
     for change in changes:
         if change["label"]:
@@ -2825,7 +2874,10 @@ def apply_page_edits(page, items=(), changes=(), removals=(), moves=(),
     labels = [
         label.strip().casefold() for label in remaining.values() if label.strip()
     ]
-    repeated = sorted({label for label in labels if labels.count(label) > 1})
+    # Only a repeat this edit would create. One that is already there is the
+    # page's own business, and refusing it refused every edit on the page.
+    renamed = {change["label"].strip().casefold() for change in changes if change["label"]}
+    repeated = sorted(label for label in renamed if labels.count(label) > 1)
     if repeated:
         raise PagesetError(
             "Two buttons on this page would end up with the same label: "
@@ -2877,7 +2929,10 @@ def apply_page_edits(page, items=(), changes=(), removals=(), moves=(),
         set(requested_slots) | set(removals) | set(moved) | set(moved.values())
         | changed_slots
     )
-    untouched = {slot: label for slot, label in by_slot.items() if slot not in touched}
+    untouched = {
+        slot: label for slot, label in by_slot.items()
+        if slot not in touched and slot not in hidden
+    }
     # A cell an addition or a move then fills is verified by that addition or
     # move, not by "this cell is empty" — removing a typo and typing the
     # correction into the same space is the most ordinary use of this feature.
@@ -3119,6 +3174,7 @@ def apply_batch(entries):
         if stopped:
             results.append({"page": page, "status": "skipped"})
             continue
+        uia.restart_deadline()
         try:
             report = apply_page_edits(
                 page,
@@ -3448,31 +3504,6 @@ def add_topic_page(title, items, parent=DEFAULT_PARENT):
         _settled_verify(lambda: _verify_page_state(window, placed))
         _exit_edit_mode(window)
         _settled_verify(lambda: _verify_final_layout(window, placed))
-
-        back = _find(window, automation_id=selectors.BACK_BUTTON, control_type="ButtonControl")
-        if back is None:
-            raise PagesetError("The new page was created, but its Back button was unavailable.")
-        _activate(back)
-        _wait_for(
-            lambda: _page_name(window).casefold() == actual_parent.casefold(),
-            "The page was created, but TD Snap did not return to its parent.",
-        )
-        link = _find(_page_group(window), name=title, control_type="ButtonControl")
-        if not link:
-            raise PagesetError("The new page exists, but its parent link was not visible.")
-        link_symbol = None
-        try:
-            _enter_edit_mode(window)
-            link = _find(_page_group(window), name=title, control_type="ButtonControl")
-            _activate(link)
-            _expand_editor(window)
-            link_symbol = _choose_symbol(window, title)
-        except PagesetError:
-            pass
-        finally:
-            _exit_edit_mode(window)
-        link = _find(_page_group(window), name=title, control_type="ButtonControl")
-        _open_page_button(window, link, title)
     except Exception as exc:
         failure = _failed_edit(
             exc,
@@ -3489,7 +3520,8 @@ def add_topic_page(title, items, parent=DEFAULT_PARENT):
             )
         _leave_edit_mode_after(window, failure)
         raise failure from exc
-    _leave_edit_mode_after(window, PagesetError(""))
+
+    link_symbol, reopen_problem = _finish_page_link(window, title, actual_parent)
 
     symbol_results.append({
         "label": title,
@@ -3507,12 +3539,13 @@ def add_topic_page(title, items, parent=DEFAULT_PARENT):
     ]
     checks = {
         "td_snap_edit": "pass",
-        "navigation": "pass",
+        "navigation": "partial" if reopen_problem else "pass",
         "content": "pass",
         "symbols": "pass" if total_symbols == expected_symbols else "partial",
         "topic_format": "pass" if styled == expected_styles else "partial",
     }
-    gaps = [name for name in ("symbols", "topic_format") if checks[name] != "pass"]
+    gaps = [name for name in ("navigation", "symbols", "topic_format")
+            if checks[name] != "pass"]
     return {
         "outcome": errors.VERIFIED_WITH_GAPS if gaps else errors.VERIFIED,
         "unverified": gaps,
@@ -3522,6 +3555,7 @@ def add_topic_page(title, items, parent=DEFAULT_PARENT):
         "symbols": symbol_results,
         "checks": checks,
         "warnings": [warning for warning in [
+            reopen_problem,
             f"TD Snap found no symbol for {_named_list(unmatched)}. "
             f"{'It was' if len(unmatched) == 1 else 'They were'} added without one — "
             "add one in TD Snap, or try different symbol search words."

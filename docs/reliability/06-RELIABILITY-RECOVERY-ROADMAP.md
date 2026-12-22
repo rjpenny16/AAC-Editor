@@ -25,8 +25,8 @@ Implemented on branch `claude/trusting-maxwell-2zo70f`, one commit per item, as 
 | B10 | Done for TD Snap | `tests/fake_tdsnap.py`, `tests/test_live_sweep.py`: 7 faults x 6 operations x 13 steps, plus 200 seeded random-timing runs. It found two defects, both fixed: a raw read error before any write escaped unclassified, and a stale read let a rollback report "restored" while the edit was still there (now a settle wait, `SETTLE_SECONDS`). Grid 3 is covered by targeted fault tests, not a full fake. |
 | C1 to C10 | Done | C1: Grid 3 keeps a per-process foreground check until T3-1 shows how its Create Cell dialog appears. C3: the pixel fingerprint is kept alongside for one release and disagreements are logged (`FINGERPRINT_MOVED`). C10: `TESTED_TDSNAP_VERSIONS` is empty until T3-1 records a version. |
 | D1, D4, D5, D6, D7 | Done | |
-| D2 | Partly done | Browser side done (no overlapping polls, newest request wins, newer status checks not dropped); server keeps requests inside the browser's deadline. Not done: a server-side AI state machine with cancel of a running generation. |
-| D3 | Partly done | Loading now checks *available* memory. Not done: running inference in a child process (packaging change, needs the installer smoke test on Windows). |
+| D2 | Done | No overlapping polls and the newest request wins, in the browser and on the server. A generation past its deadline, or replaced by a newer request, is stopped with its process. |
+| D3 | Done | Inference runs in a child process, and loading checks *available* memory. The installer smoke test gets one real suggestion from the installed app on Windows. |
 | E1, E2, E3, E5, E7 | Done | E7: [WHAT_RESULTS_MEAN.md](../WHAT_RESULTS_MEAN.md). |
 | E4 | Partly done | The failure, verification and settle logic of `apply_page_edits` are now separate functions exercised by the sweep; the full plan/execute/verify/restore split was not done, to avoid a large refactor of the live path before T3-1. |
 | E6 | Partly done | Scans of each connected state with no dialog added. NVDA and Narrator passes need a person. |

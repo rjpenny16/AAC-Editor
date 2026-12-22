@@ -65,6 +65,11 @@ jobs:
           coverage report
           python scripts/check_coverage.py
 
+      # A suggestion engine built for newer processors ends the app on most
+      # laptops, and no other check here would notice.
+      - name: Check the Windows suggestion engine runs on ordinary computers
+        run: python scripts/check_engine_portability.py
+
       - name: Audit project dependencies
         run: python -m pip_audit .
 
@@ -83,7 +88,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install ".[ai,dev]" --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+          pip install --constraint packaging/release-constraints.txt ".[ai,dev]" --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
 
       - name: Fetch real page-set fixture
         run: python scripts/fetch_fixture.py
@@ -196,6 +201,15 @@ jobs:
         run: |
           pip install .
           npm ci
+
+      # The app's server closes each connection after one request, so the suite
+      # opens about 10,000 in four minutes. Windows holds each closed one back
+      # for a while and then refuses new ones (ERR_ADDRESS_IN_USE), which failed
+      # a different test each time. A person opens about 44 per launch.
+      - name: Give the browser suite enough ports
+        run: |
+          netsh int ipv4 set dynamicport tcp start=10000 num=55535
+          netsh int ipv4 show dynamicport tcp
 
       - name: Run browser tests in Edge
         env:
