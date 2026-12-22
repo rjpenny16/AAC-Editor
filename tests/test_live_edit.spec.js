@@ -5591,7 +5591,11 @@ test.describe('quitting and coming back', () => {
     await expect(page.locator('#recover-banner')).toBeVisible();
     await expect(page.locator('#recover-banner-text')).toContainText('client.sps');
     page.once('dialog', (dialog) => dialog.accept());
+    // The list is read again for the next copy, and may still hold this one.
+    const listed = page.waitForResponse('**/api/pageset/recoverable');
     await page.locator('#recover-discard-btn').click();
+    await listed;
+    await page.evaluate(() => new Promise((resolve) => { setTimeout(resolve, 50); }));
     await expect(page.locator('#recover-banner')).toBeHidden();
     await expect.poll(() => closed).toBe(1);
   });

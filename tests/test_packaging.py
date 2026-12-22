@@ -19,10 +19,10 @@ def read(path: str) -> str:
 
 def test_version_has_one_source_and_is_ready_for_release():
     project = read("pyproject.toml")
-    assert tdsnap.__version__ == "2.3.0"
+    assert tdsnap.__version__ == "2.4.0rc1"
     assert 'dynamic = ["version"]' in project
     assert 'version = { attr = "tdsnap.__version__" }' in project
-    assert '\nversion = "2.3.0"' not in project
+    assert f'\nversion = "{tdsnap.__version__}"' not in project
 
 
 def _requested_execution_level(name: str) -> dict:
@@ -306,3 +306,20 @@ def test_the_installed_app_is_asked_for_a_real_suggestion():
     smoke = read("packaging/smoke_test.ps1")
     assert "/api/ai/words" in smoke
     assert "engine_problem" in smoke
+
+
+def test_the_checked_installer_can_be_downloaded_with_its_checksum():
+    """The test build people try is the one the smoke check installed."""
+    workflow = (ROOT / ".github/workflows/package-smoke.yml").read_text(encoding="utf-8")
+    checked = workflow.index("smoke_test.ps1")
+    assert "Get-FileHash" in workflow[checked:]
+    upload = workflow.index("actions/upload-artifact", checked)
+    assert "test-build" in workflow[upload:]
+    assert ".sha256" in workflow[upload:]
+
+
+def test_a_test_build_version_cannot_be_released_by_a_tag():
+    workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    pattern = re.search(r"-notmatch '([^']+)'", workflow).group(1)
+    assert not re.match(pattern, "v2.4.0rc1")
+    assert re.match(pattern, "v2.4.0")

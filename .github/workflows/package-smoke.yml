@@ -48,3 +48,27 @@ jobs:
           ./packaging/build.ps1 -Version $version
           $installer = "dist/installer/AACEditor-$version-windows-x64-setup.exe"
           ./packaging/smoke_test.ps1 -Installer $installer -ExpectedVersion $version -AllowInstall
+
+      # The build people try before a release is the one this job just installed,
+      # started, and got a suggestion from. It is not a release: release.yml only
+      # accepts vX.Y.Z tags.
+      - name: Record the installer's checksum
+        id: installer
+        shell: pwsh
+        run: |
+          $version = (python -c "import tdsnap; print(tdsnap.__version__)").Trim()
+          $installer = "dist/installer/AACEditor-$version-windows-x64-setup.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $installer)" | Set-Content -Encoding ascii "$installer.sha256"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "Test build $version, not a release. SHA-256: ``$hash``" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Keep the checked installer as a test build
+        uses: actions/upload-artifact@v7
+        with:
+          name: AACEditor-test-build-${{ steps.installer.outputs.version }}
+          path: |
+            dist/installer/*-setup.exe
+            dist/installer/*.sha256
+          if-no-files-found: error
+          retention-days: 30

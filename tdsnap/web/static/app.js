@@ -189,6 +189,7 @@ $("restart-reload-btn").addEventListener("click", () => {
 /* ---------- edited copies a previous run left unsaved (REL-007, REL-021) ---------- */
 
 let recoverable = null;
+const discarded = new Set(); // never offered again, even while still being removed
 
 async function offerRecoverableCopy() {
   let sessions = [];
@@ -197,7 +198,7 @@ async function offerRecoverableCopy() {
   } catch {
     return;
   }
-  recoverable = sessions[0] || null;
+  recoverable = sessions.find((item) => !discarded.has(item.session_id)) || null;
   if (!recoverable) return;
   const when = new Date(recoverable.modified * 1000).toLocaleString();
   $("recover-banner-text").textContent =
@@ -219,6 +220,7 @@ $("recover-discard-btn").addEventListener("click", async () => {
   if (!recoverable) return;
   if (!window.confirm(`Discard the unsaved edits to “${recoverable.filename}”? The original file is not affected.`)) return;
   $("recover-banner").hidden = true;
+  discarded.add(recoverable.session_id);
   try {
     await api(`/api/pageset/${encodeURIComponent(recoverable.session_id)}/close`, { method: "POST" });
   } catch {

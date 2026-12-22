@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         host: ["localhost", "127.0.0.1"]
-        copy: [1, 2]
+        ports: ["default", "wide"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -23,10 +23,11 @@ jobs:
       - run: |
           pip install .
           npm ci
+      - if: matrix.ports == 'wide'
+        run: netsh int ipv4 set dynamicport tcp start=10000 num=55535
       - shell: bash
         env: { PW_CHANNEL: msedge }
         run: |
           python -m tdsnap.web --no-browser --port 8765 > server.log 2>&1 &
           sleep 6
           node scripts/probe_start.js http://${{ matrix.host }}:8765 420
-          grep -vE '" (200|304) ' server.log | tail -60
