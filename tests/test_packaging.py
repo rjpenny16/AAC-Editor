@@ -285,7 +285,7 @@ def test_an_engine_at_another_version_is_noticed(monkeypatch):
     assert re.fullmatch(r"\d+(\.\d+)+", pinned)
     monkeypatch.setattr(check, "installed_version", lambda: pinned)
     assert check.main() == 0
-    monkeypatch.setattr(check, "installed_version", lambda: "0.3.38")
+    monkeypatch.setattr(check, "installed_version", lambda: f"{pinned}.1")
     assert check.main() == 1
     monkeypatch.setattr(check, "installed_version", lambda: None)
     assert check.main() == 1
